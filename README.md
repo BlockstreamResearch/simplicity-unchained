@@ -4,6 +4,9 @@ Simplicity Unchained brings [Simplicity](https://simplicity-lang.org/) to Bitcoi
 
 The primary target is **Bitcoin**, using `bitcoin-policy-v1`, with confidential multi-asset support for Liquid through `liquid-policy-v1`. The CLI and demo default to Bitcoin Testnet4 and Liquid Testnet.
 
+<img width="876" height="941" alt="image" src="https://github.com/user-attachments/assets/bf986a57-7605-42d5-b6a9-d14ea49a6899" />
+
+
 > ⚠️ **Warning: Project Under Development**
 >
 > This project has not been independently audited and is **not safe for use in production environments**.
