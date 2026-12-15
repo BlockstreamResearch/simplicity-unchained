@@ -16,7 +16,10 @@ use std::str::FromStr;
 use axum::Router;
 use clap::Parser;
 use log::{error, info};
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+};
 
 use crate::handlers::SignerState;
 
@@ -66,6 +69,8 @@ async fn start(config_path: PathBuf) -> Result<(), String> {
     )
     .map_err(|e| format!("Failed to initialize signer state: {}", e))?;
 
+    let shutdown =
+        stop_signal().map_err(|e| format!("Failed to install stop signal handlers: {e}"))?;
     let app = Router::new().merge(handlers::routes(signer_state));
 
     let bind_addr = format!("0.0.0.0:{}", config.service.port);
@@ -78,6 +83,21 @@ async fn start(config_path: PathBuf) -> Result<(), String> {
         .map_err(|e| format!("Failed to read the listening address: {e}"))?;
     info!("Starting service on {address}...");
 
-    server::serve(listener, app).await;
+    server::serve(listener, app, shutdown).await;
+    info!("Service stopped");
     Ok(())
+}
+
+/// Returns a future that completes on SIGTERM, which Docker and systemd send, or Ctrl-C.
+/// Containers need the handlers: the kernel ignores unhandled signals for process 1.
+fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        let name = tokio::select! {
+            _ = terminate.recv() => "SIGTERM",
+            _ = interrupt.recv() => "SIGINT",
+        };
+        info!("Received {name}; finishing requests in progress");
+    })
 }

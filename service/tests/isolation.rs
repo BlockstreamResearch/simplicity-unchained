@@ -415,3 +415,24 @@ fn liquid_operations_work_through_workers() {
     expected.context().revalidate(&pset).unwrap();
     assert_eq!(pset.inputs()[0].tap_script_sigs.len(), 1);
 }
+
+#[test]
+fn stopping_finishes_requests_in_progress_and_closes_idle_connections() {
+    let mut service = Service::start(&KEY, "worker_timeout_ms = 1500\n");
+    let mut idle = service.connect();
+    thread::scope(|scope| {
+        // Keeps a worker busy until its deadline, after the stop signal.
+        let request = scope.spawn({
+            let service = ServiceClient {
+                address: service.address,
+            };
+            move || service.tweak("bitcoin", &exponential_program()).0
+        });
+        thread::sleep(Duration::from_millis(500));
+        let log = service.process.stop(Duration::from_secs(5));
+        assert!(log.contains("SIGTERM") && log.contains("Service stopped"));
+        assert!([504, 422].contains(&request.join().unwrap()));
+    });
+    assert_eq!(idle.read(&mut [0]).unwrap(), 0);
+    assert!(TcpStream::connect(service.address).is_err());
+}

@@ -59,6 +59,25 @@ impl ServiceProcess {
         }
     }
 
+    /// Sends SIGTERM, requires a clean exit within `limit` and returns the service's log.
+    pub fn stop(&mut self, limit: Duration) -> String {
+        // SAFETY: the child has not been waited for, so its process ID is still valid.
+        assert_eq!(unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) }, 0);
+        let deadline = Instant::now() + limit;
+        let status = loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "service did not stop in time");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success(), "{status}");
+        let mut log = String::new();
+        let stdout = self.0.stdout.as_mut().unwrap();
+        stdout.read_to_string(&mut log).unwrap();
+        log
+    }
+
     /// Waits until a service configured with port 0 listens, and returns its address.
     ///
     /// Reserving a port in the test and releasing it for the service would be a race: a

@@ -203,6 +203,8 @@ async fn run_process(input: Vec<u8>) -> Result<Vec<u8>, WorkError> {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
+        // Ctrl-C signals the whole foreground group, but jobs in progress should finish.
+        .process_group(0)
         // Timeouts and client disconnects drop this future, which must stop the work.
         .kill_on_drop(true)
         .spawn()
@@ -220,6 +222,8 @@ async fn run_process(input: Vec<u8>) -> Result<Vec<u8>, WorkError> {
 /// Any other failure, including a panic, is an exit code and means a fault in the service.
 fn exit_result(status: ExitStatus) -> Result<(), WorkError> {
     match status.signal() {
+        // Sent by whoever is stopping the service, for example systemd.
+        Some(libc::SIGTERM | libc::SIGINT) => Err(WorkError::WorkerFailed(status.to_string())),
         Some(_) => Err(WorkError::ProgramCrashed(status.to_string())),
         None if status.success() => Ok(()),
         None => Err(WorkError::WorkerFailed(status.to_string())),
@@ -346,7 +350,7 @@ mod tests {
         for signal in [libc::SIGABRT, libc::SIGSEGV, libc::SIGKILL, libc::SIGXCPU] {
             assert!(matches!(result(signal), Err(WorkError::ProgramCrashed(_))));
         }
-        for fault in [1 << 8, 101 << 8] {
+        for fault in [1 << 8, 101 << 8, libc::SIGTERM, libc::SIGINT] {
             assert!(matches!(result(fault), Err(WorkError::WorkerFailed(_))));
         }
     }
