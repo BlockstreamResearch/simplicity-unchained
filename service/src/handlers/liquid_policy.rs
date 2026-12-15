@@ -1,6 +1,9 @@
 //! Strict new Liquid profile endpoints. Never accept local unblinding secrets.
-use super::SignerState;
-use crate::work::{MAX_BODY_BYTES, WorkPermit};
+use super::{PublicState, SignerState};
+use crate::{
+    work::{MAX_BODY_BYTES, WorkAvailable, WorkPermit},
+    worker::{self, Authorization, Job, Reply, SignRequest},
+};
 use axum::{
     Json,
     extract::State,
@@ -8,20 +11,20 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use simplicity_unchained_policy::liquid::{
     self as policy,
     elements::{
         encode::{deserialize, serialize},
         pset::PartiallySignedTransaction as Pset,
-        secp256k1_zkp::{Keypair, PublicKey, Secp256k1, SecretKey, XOnlyPublicKey},
+        secp256k1_zkp::{Keypair, PublicKey, XOnlyPublicKey},
         taproot::TapNodeHash,
     },
 };
 use std::str::FromStr;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TweakRequest {
     pub profile_hash: String,
@@ -29,7 +32,7 @@ pub struct TweakRequest {
     pub program: String,
     pub redeem_script_hex: String,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransactionRequest {
     pub profile_hash: String,
@@ -67,16 +70,8 @@ fn key(value: &str) -> Result<XOnlyPublicKey> {
         _ => Err("expected compressed/x-only public key".into()),
     }
 }
-fn base_key(state: &SignerState) -> XOnlyPublicKey {
-    Keypair::from_secret_key(
-        &Secp256k1::new(),
-        &SecretKey::from_slice(&state.secret_key.secret_bytes()).expect("valid secret"),
-    )
-    .x_only_public_key()
-    .0
-}
 fn binding(
-    state: &SignerState,
+    state: &PublicState,
     fingerprint: &str,
     network: &str,
     program: &str,
@@ -90,10 +85,15 @@ fn binding(
     }
     Ok((base64(program)?, hex_bytes(data)?))
 }
-fn prepare_request(
-    state: &SignerState,
-    r: &TransactionRequest,
-) -> Result<(Pset, policy::PreparedPolicy)> {
+struct DecodedTransaction {
+    program: Vec<u8>,
+    data: Vec<u8>,
+    pset: Pset,
+    user: XOnlyPublicKey,
+    recovery: TapNodeHash,
+}
+/// Decodes everything except the program, which only a worker may decode.
+fn decode_transaction(state: &PublicState, r: &TransactionRequest) -> Result<DecodedTransaction> {
     let (program, data) = binding(
         state,
         &r.profile_hash,
@@ -101,32 +101,38 @@ fn prepare_request(
         &r.program,
         &r.redeem_script_hex,
     )?;
-    let pset: Pset = deserialize(&hex_bytes(&r.pset_hex)?).map_err(|e| e.to_string())?;
+    let pset = deserialize(&hex_bytes(&r.pset_hex)?).map_err(|e| e.to_string())?;
     let recovery: [u8; 32] = hex_bytes(&r.user_leaf_hash_hex)?
         .try_into()
         .map_err(|_| "recovery hash must be 32 bytes")?;
-    let prepared = policy::PreparedPolicy::new(
-        &program,
-        &pset,
-        r.input_index,
-        &data,
-        state.liquid_network,
-        base_key(state),
-        key(&r.user_pubkey)?,
-        TapNodeHash::from_byte_array(recovery),
-    )
-    .map_err(|e| e.to_string())?;
-    Ok((pset, prepared))
+    Ok(DecodedTransaction {
+        program,
+        data,
+        pset,
+        user: key(&r.user_pubkey)?,
+        recovery: TapNodeHash::from_byte_array(recovery),
+    })
 }
-pub(crate) fn execute(
-    state: &SignerState,
+fn prepare_context(state: &PublicState, r: &TransactionRequest) -> Result<policy::PreparedPolicy> {
+    let decoded = decode_transaction(state, r)?;
+    policy::PreparedPolicy::new(
+        &decoded.program,
+        &decoded.pset,
+        r.input_index,
+        &decoded.data,
+        state.liquid_network,
+        state.base_key,
+        decoded.user,
+        decoded.recovery,
+    )
+    .map_err(|e| e.to_string())
+}
+/// Returns the prepared policy and its execution cost if the policy accepts the request.
+fn evaluate_request(
+    state: &PublicState,
     r: &TransactionRequest,
-    operation: &str,
-) -> Result<Value> {
-    let (mut pset, prepared) = prepare_request(state, r)?;
-    if operation == "prepare" {
-        return Ok(json!({"context":prepared.summary()}));
-    }
+) -> Result<(policy::PreparedPolicy, u32)> {
+    let prepared = prepare_context(state, r)?;
     let witness = base64(
         r.witness
             .as_ref()
@@ -135,84 +141,145 @@ pub(crate) fn execute(
     let cost = prepared
         .evaluate_default(&witness)
         .map_err(|e| e.to_string())?;
-    if operation == "evaluate" {
-        return Ok(
-            json!({"accepted":true,"context":prepared.summary(),"execution_cost_milliweight":cost}),
-        );
-    }
-    if operation != "sign" {
-        return Err("unsupported Liquid policy operation".into());
-    }
-    let secp = Secp256k1::new();
-    let pair = Keypair::from_secret_key(
-        &secp,
-        &SecretKey::from_slice(&state.secret_key.secret_bytes()).expect("valid secret"),
-    );
-    let tweak = policy::service_tweak(
-        pair.x_only_public_key().0,
-        prepared.cmr().to_byte_array(),
-        prepared.context().script_data(),
-        state.liquid_network,
+    Ok((prepared, cost))
+}
+/// Signs a transaction whose policy was accepted by a worker. The context, and so the
+/// signed digest, is rebuilt here from the request. The program is not decoded again.
+fn sign_internal(
+    state: &SignerState,
+    r: &TransactionRequest,
+    authorization: &Authorization,
+) -> Result<Value> {
+    let DecodedTransaction {
+        data,
+        mut pset,
+        user,
+        recovery,
+        ..
+    } = decode_transaction(&state.public, r)?;
+    let public = &state.public;
+    let context = policy::Context::new(
+        &pset,
+        r.input_index,
+        authorization.cmr,
+        &data,
+        public.liquid_network,
+        public.base_key,
+        user,
+        recovery,
     )
     .map_err(|e| e.to_string())?;
-    let pair = pair
-        .add_xonly_tweak(&secp, &tweak)
+    let tweak = policy::service_tweak(
+        public.base_key,
+        authorization.cmr,
+        &data,
+        public.liquid_network,
+    )
+    .map_err(|e| e.to_string())?;
+    let pair = Keypair::from_secret_key(&state.secp, &state.secret_key)
+        .add_xonly_tweak(&state.secp, &tweak)
         .map_err(|e| e.to_string())?;
-    let sig = policy::add_signature(prepared.context(), &mut pset, pair.secret_key(), true)
+    let sig = policy::add_signature(&context, &mut pset, pair.secret_key(), true)
         .map_err(|e| e.to_string())?;
+    super::log_signature(
+        public.liquid_network.name(),
+        context.tx().txid(),
+        r.input_index,
+        context.cooperative().service_pubkey,
+        authorization,
+    );
     Ok(
-        json!({"pset_hex":hex::encode(serialize(&pset)),"signature_hex":hex::encode(sig.sig.as_ref()),"public_key_hex":prepared.context().cooperative().service_pubkey.to_string(),"input_index":r.input_index,"context":prepared.summary(),"execution_cost_milliweight":cost}),
+        json!({"pset_hex":hex::encode(serialize(&pset)),"signature_hex":hex::encode(sig.sig.as_ref()),"public_key_hex":context.cooperative().service_pubkey.to_string(),"input_index":r.input_index,"context":context.summary(),"execution_cost_milliweight":authorization.execution_cost_milliweight}),
     )
 }
-async fn work(
-    permit: WorkPermit,
-    job: impl FnOnce() -> Result<Value> + Send + 'static,
-) -> Response {
-    match permit.run(job).await {
-        Ok(Ok(v)) => Json(v).into_response(),
-        Ok(Err(e)) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"error":e,"code":"invalid_liquid_policy"})),
-        )
-            .into_response(),
-        Err(e) => e.into_response(),
+fn to_reply(result: Result<Value>) -> Reply {
+    match result {
+        Ok(body) => Reply::json(StatusCode::OK, &body),
+        Err(error) => {
+            // Debug formatting escapes line breaks that a request could contain.
+            log::warn!("[422] Liquid policy request rejected: {error:?}");
+            Reply::json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &json!({"error":error,"code":"invalid_liquid_policy"}),
+            )
+        }
     }
 }
+pub(crate) fn prepare_reply(state: &PublicState, r: &TransactionRequest) -> Reply {
+    to_reply(prepare_context(state, r).map(|prepared| json!({"context":prepared.summary()})))
+}
+pub(crate) fn evaluate_reply(state: &PublicState, r: &TransactionRequest) -> Reply {
+    to_reply(evaluate_request(state, r).map(|(prepared, cost)| {
+        json!({"accepted":true,"context":prepared.summary(),"execution_cost_milliweight":cost})
+    }))
+}
+pub(crate) fn authorize_reply(state: &PublicState, r: &TransactionRequest) -> Reply {
+    to_reply(evaluate_request(state, r).map(|(prepared, cost)| {
+        json!(Authorization {
+            cmr: prepared.cmr().to_byte_array(),
+            execution_cost_milliweight: cost,
+        })
+    }))
+}
+pub(crate) fn sign_reply(
+    state: &SignerState,
+    r: &TransactionRequest,
+    authorization: &Authorization,
+) -> Reply {
+    to_reply(sign_internal(state, r, authorization))
+}
+pub(crate) fn tweak_reply(state: &PublicState, r: &TweakRequest) -> Reply {
+    to_reply(tweak_internal(state, r))
+}
+fn tweak_internal(state: &PublicState, r: &TweakRequest) -> Result<Value> {
+    let (program, data) = binding(
+        state,
+        &r.profile_hash,
+        &r.network,
+        &r.program,
+        &r.redeem_script_hex,
+    )?;
+    let cmr = policy::policy_cmr(&program)
+        .map_err(|e| e.to_string())?
+        .to_byte_array();
+    let base = state.base_key;
+    Ok(
+        json!({"profile":policy::PROFILE_NAME,"profile_hash":hex::encode(policy::profile_hash()),"network":state.liquid_network.name(),"genesis_hash":hex::encode(state.liquid_network.genesis_hash().to_byte_array()),"cmr":hex::encode(cmr),"signing_commitment":hex::encode(policy::signing_commitment(cmr,&data,state.liquid_network).map_err(|e| e.to_string())?),"public_key_hex":policy::tweak_public_key(base,cmr,&data,state.liquid_network).map_err(|e| e.to_string())?.to_string(),"base_public_key_hex":base.to_string()}),
+    )
+}
 pub async fn capabilities(State(state): State<SignerState>, permit: WorkPermit) -> Response {
-    work(permit,move || Ok(json!({"profile":policy::PROFILE_NAME,"profile_hash":hex::encode(policy::profile_hash()),"network":state.liquid_network.name(),"genesis_hash":hex::encode(state.liquid_network.genesis_hash().to_byte_array()),"base_public_key_hex":base_key(&state).to_string(),"manifest":policy::manifest(),"limits":{"max_body_bytes":MAX_BODY_BYTES,"max_blocking_jobs":crate::work::MAX_BLOCKING_JOBS},"provenance":"verified PSET exact asset/value disclosure proofs; parent content, NOT chain state"}))).await
+    match permit.run(move || Reply::json(StatusCode::OK, &json!({"profile":policy::PROFILE_NAME,"profile_hash":hex::encode(policy::profile_hash()),"network":state.public.liquid_network.name(),"genesis_hash":hex::encode(state.public.liquid_network.genesis_hash().to_byte_array()),"base_public_key_hex":state.public.base_key.to_string(),"manifest":policy::manifest(),"limits":{"max_body_bytes":MAX_BODY_BYTES,"max_blocking_jobs":state.work.size()},"provenance":"verified PSET exact asset/value disclosure proofs; parent content, NOT chain state"}))).await {
+        Ok(reply) => reply.into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 pub async fn tweak(
     State(state): State<SignerState>,
-    permit: WorkPermit,
+    _: WorkAvailable,
     Json(r): Json<TweakRequest>,
 ) -> Response {
-    work(permit,move || {
-        let (program,data) = binding(&state,&r.profile_hash,&r.network,&r.program,&r.redeem_script_hex)?;
-        let cmr = policy::policy_cmr(&program).map_err(|e| e.to_string())?.to_byte_array();
-        let base = base_key(&state);
-        Ok(json!({"profile":policy::PROFILE_NAME,"profile_hash":hex::encode(policy::profile_hash()),"network":state.liquid_network.name(),"genesis_hash":hex::encode(state.liquid_network.genesis_hash().to_byte_array()),"cmr":hex::encode(cmr),"signing_commitment":hex::encode(policy::signing_commitment(cmr,&data,state.liquid_network).map_err(|e| e.to_string())?),"public_key_hex":policy::tweak_public_key(base,cmr,&data,state.liquid_network).map_err(|e| e.to_string())?.to_string(),"base_public_key_hex":base.to_string()}))
-    }).await
+    worker::dispatch(state, Job::LiquidTweak(r)).await
 }
 pub async fn prepare(
     State(state): State<SignerState>,
-    permit: WorkPermit,
+    _: WorkAvailable,
     Json(r): Json<TransactionRequest>,
 ) -> Response {
-    work(permit, move || execute(&state, &r, "prepare")).await
+    worker::dispatch(state, Job::LiquidPrepare(r)).await
 }
 pub async fn evaluate(
     State(state): State<SignerState>,
-    permit: WorkPermit,
+    _: WorkAvailable,
     Json(r): Json<TransactionRequest>,
 ) -> Response {
-    work(permit, move || execute(&state, &r, "evaluate")).await
+    worker::dispatch(state, Job::LiquidEvaluate(r)).await
 }
 pub async fn sign(
     State(state): State<SignerState>,
-    permit: WorkPermit,
+    _: WorkAvailable,
     Json(r): Json<TransactionRequest>,
 ) -> Response {
-    work(permit, move || execute(&state, &r, "sign")).await
+    worker::dispatch(state, Job::Authorize(SignRequest::Liquid(r))).await
 }
 #[cfg(test)]
 mod tests;

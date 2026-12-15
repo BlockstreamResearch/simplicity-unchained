@@ -47,10 +47,19 @@ private_key = ""
 bitcoin_network = "testnet4"
 # Liquid network: liquid or liquidtestnet (default)
 liquid_network = "liquidtestnet"
+# Concurrent worker processes (default: available CPUs, at least 2)
+# worker_slots = 4
+# Time limit for one worker in milliseconds, 1 to 5000 (default: 500)
+# worker_timeout_ms = 500
 ```
 
 `bitcoin_network` is required. `liquid_network` is optional and defaults to
 Liquid Testnet. Requests must match the configured network for their profile.
+
+Raise `worker_timeout_ms` if valid requests return 504 on a slow host.
+
+Don't expose the service directly to the internet. Put it behind a reverse proxy with
+TLS and per-client limits, such as [nginx.example.conf](nginx.example.conf).
 
 ### Docker
 
@@ -172,9 +181,11 @@ finalize locally.
 
 ### Limits and Errors
 
-Requests are limited to 2 MiB, two concurrent CPU workers, a five-second response
-deadline and 10,000,000 milliweight per evaluation. A timed-out worker retains
-its slot until it exits. Busy requests return 503; timeouts return 504.
+Requests are limited to 2 MiB and 10,000,000 milliweight per evaluation. Each policy
+request runs in its own worker process, with up to 256 MiB of memory on Linux.
+Programs that exceed the memory limit return 422, busy requests 503 and timeouts 504.
+
+Every signature is logged with its transaction ID.
 
 Invalid fields, context, proofs or policy execution return non-success HTTP
 responses. Operation errors contain `error` and `code`; request-decoding

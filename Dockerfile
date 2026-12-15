@@ -1,7 +1,9 @@
 # Multi-stage Dockerfile for Simplicity Unchained Service
 
 # Stage 1: Builder
-FROM rust:1.92-slim as builder
+# Use the same Debian release as the runtime stage: a newer glibc here can produce a
+# binary that does not start there.
+FROM rust:1.92-slim-bookworm as builder
 
 # Install build dependencies
 RUN apt-get update && apt-get install -y \

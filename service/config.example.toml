@@ -4,3 +4,7 @@ port = 30431
 # This deliberately empty example cannot start the signer.
 private_key = ""
 bitcoin_network = "testnet4"
+# Concurrent worker processes (default: available CPUs, at least 2)
+# worker_slots = 4
+# Time limit for one worker in milliseconds, 1 to 5000 (default: 500)
+# worker_timeout_ms = 500

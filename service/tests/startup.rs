@@ -1,87 +1,14 @@
+mod common;
+
 use std::{
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    path::Path,
-    process::{Child, Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+use common::{ServiceProcess, configuration, test_directory, write_configuration};
 use simplicity_unchained_core::utils::generate_keypair;
-use tempfile::{NamedTempFile, TempDir};
-
-struct ServiceProcess(Child);
-
-impl ServiceProcess {
-    fn spawn(directory: &Path, config: Option<&Path>) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_service"));
-        command.arg("start").current_dir(directory);
-        if let Some(config) = config {
-            command.arg("--config").arg(config);
-        }
-        Self(
-            command
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        )
-    }
-
-    fn assert_failure(&mut self, expected: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Some(status) = self.0.try_wait().unwrap() {
-                assert!(
-                    !status.success(),
-                    "startup unexpectedly exited successfully"
-                );
-                let mut logs = String::new();
-                self.0
-                    .stdout
-                    .take()
-                    .unwrap()
-                    .read_to_string(&mut logs)
-                    .unwrap();
-                self.0
-                    .stderr
-                    .take()
-                    .unwrap()
-                    .read_to_string(&mut logs)
-                    .unwrap();
-                assert!(logs.contains(expected), "missing startup error: {expected}");
-                return logs;
-            }
-            assert!(Instant::now() < deadline, "startup did not fail promptly");
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-
-impl Drop for ServiceProcess {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn configuration(key: &str, port: u16) -> String {
-    format!(
-        "[service]\nport = {port}\nprivate_key = \"{key}\"\n\
-         bitcoin_network = \"testnet4\"\n"
-    )
-}
-
-fn write_configuration(directory: &Path, contents: &str) -> NamedTempFile {
-    let mut file = NamedTempFile::new_in(directory).unwrap();
-    file.write_all(contents.as_bytes()).unwrap();
-    file
-}
-
-fn test_directory() -> TempDir {
-    TempDir::new_in(std::env::current_dir().unwrap()).unwrap()
-}
 
 #[test]
 fn missing_configuration_exits_unsuccessfully() {
@@ -175,35 +102,21 @@ fn occupied_port_exits_unsuccessfully() {
 #[test]
 fn explicit_read_only_configuration_starts_and_serves_requests() {
     let directory = test_directory();
-    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap();
     let (secret_key, _) = generate_keypair();
     let file = write_configuration(
         directory.path(),
         &format!(
             "{}elements_network = \"liquidtestnet\"\n",
-            configuration(&hex::encode(secret_key.secret_bytes()), address.port()),
+            configuration(&hex::encode(secret_key.secret_bytes()), 0),
         ),
     );
     let mut permissions = fs::metadata(file.path()).unwrap().permissions();
     permissions.set_readonly(true);
     fs::set_permissions(file.path(), permissions).unwrap();
-    drop(reservation);
     let mut process = ServiceProcess::spawn(directory.path(), Some(file.path()));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut connection = loop {
-        assert!(
-            process.0.try_wait().unwrap().is_none(),
-            "service exited during startup"
-        );
-        if let Ok(connection) = TcpStream::connect_timeout(&address, Duration::from_millis(100)) {
-            break connection;
-        }
-        assert!(Instant::now() < deadline, "service did not become ready");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let mut connection = TcpStream::connect(process.wait_until_listening()).unwrap();
     connection
-        .set_read_timeout(Some(Duration::from_secs(1)))
+        .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     connection.write_all(
         b"GET /simplicity-unchained/version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -222,4 +135,24 @@ fn shipped_example_has_no_usable_key() {
     let file = write_configuration(directory.path(), include_str!("../config.example.toml"));
     ServiceProcess::spawn(directory.path(), Some(file.path()))
         .assert_failure("Invalid private key");
+}
+
+#[test]
+fn out_of_range_worker_limits_exit_unsuccessfully() {
+    for (option, expected) in [
+        ("worker_slots = 0", "worker_slots must be 1 to 1024"),
+        (
+            "worker_timeout_ms = 0",
+            "worker_timeout_ms must be 1 to 5000",
+        ),
+        (
+            "worker_timeout_ms = 5001",
+            "worker_timeout_ms must be 1 to 5000",
+        ),
+    ] {
+        let directory = test_directory();
+        let contents = configuration(&hex::encode([0xcd; 32]), 1) + option;
+        let file = write_configuration(directory.path(), &contents);
+        ServiceProcess::spawn(directory.path(), Some(file.path())).assert_failure(expected);
+    }
 }
