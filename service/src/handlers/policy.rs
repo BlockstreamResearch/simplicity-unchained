@@ -16,13 +16,20 @@ use simplicity::bitcoin::{
     secp256k1::{Message, XOnlyPublicKey},
     taproot::{LeafVersion, TapNodeHash},
 };
-use simplicity_unchained_core::policy::{PolicyError, PreparedPolicy, policy_cmr, prepare_policy};
-use simplicity_unchained_policy::{self as policy, ContextSummary, Limits, Manifest, PROFILE_NAME};
+use simplicity_unchained_core::policy::{
+    EvaluationResult, PolicyError, PreparedPolicy, policy_cmr, prepare_policy,
+};
+use simplicity_unchained_policy::{
+    self as policy, Context, ContextSummary, Limits, Manifest, PROFILE_NAME,
+};
 
-use super::SignerState;
-use crate::work::{MAX_BLOCKING_JOBS, MAX_BODY_BYTES, WorkPermit};
+use super::{PublicState, SignerState};
+use crate::{
+    work::{MAX_BODY_BYTES, WorkAvailable, WorkPermit},
+    worker::{self, Authorization, Job, Reply, SignRequest},
+};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TweakRequest {
     pub profile_hash: String,
@@ -31,7 +38,7 @@ pub struct TweakRequest {
     pub redeem_script_hex: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransactionRequest {
     pub profile_hash: String,
@@ -168,26 +175,30 @@ impl ApiError {
     }
 }
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
+impl From<ApiError> for Reply {
+    fn from(error: ApiError) -> Self {
         #[derive(Serialize)]
         struct ErrorBody {
             error: String,
             code: &'static str,
         }
-        log::warn!("[{}] Policy {}: {}", self.status, self.code, self.message);
-        (
-            self.status,
-            Json(ErrorBody {
-                error: self.message,
-                code: self.code,
-            }),
+        log::warn!(
+            "[{}] Policy {}: {}",
+            error.status,
+            error.code,
+            error.message
+        );
+        Reply::json(
+            error.status,
+            &ErrorBody {
+                error: error.message,
+                code: error.code,
+            },
         )
-            .into_response()
     }
 }
 
-fn configured_network(state: &SignerState) -> (bitcoin::Network, &'static str) {
+pub(crate) fn configured_network(state: &PublicState) -> (bitcoin::Network, &'static str) {
     match state.bitcoin_network {
         simplicity_unchained_core::BitcoinNetwork::Mainnet => {
             (bitcoin::Network::Bitcoin, "bitcoin")
@@ -246,7 +257,7 @@ struct Binding {
 }
 
 fn decode_binding(
-    state: &SignerState,
+    state: &PublicState,
     profile_hash: &str,
     network: &str,
     program: &str,
@@ -280,16 +291,18 @@ fn decode_binding(
     })
 }
 
-fn base_public_key(state: &SignerState) -> XOnlyPublicKey {
-    UntweakedKeypair::from_secret_key(&*state.secp, &state.secret_key)
-        .x_only_public_key()
-        .0
+struct DecodedTransaction {
+    binding: Binding,
+    psbt: Psbt,
+    user: XOnlyPublicKey,
+    recovery: TapNodeHash,
 }
 
-fn prepare_request(
-    state: &SignerState,
+/// Decodes everything except the program, which only a worker may decode.
+fn decode_transaction(
+    state: &PublicState,
     request: &TransactionRequest,
-) -> Result<(Psbt, PreparedPolicy), ApiError> {
+) -> Result<DecodedTransaction, ApiError> {
     let binding = decode_binding(
         state,
         &request.profile_hash,
@@ -298,19 +311,30 @@ fn prepare_request(
         &request.redeem_script_hex,
     )?;
     let bytes = decode_hex("psbt_hex", &request.psbt_hex)?;
-    let psbt = Psbt::deserialize(&bytes).map_err(|error| ApiError::invalid("psbt_hex", error))?;
-    let prepared = prepare_policy(
-        &binding.program,
-        &psbt,
+    Ok(DecodedTransaction {
+        binding,
+        psbt: Psbt::deserialize(&bytes).map_err(|error| ApiError::invalid("psbt_hex", error))?,
+        user: decode_user_key(&request.user_pubkey)?,
+        recovery: decode_recovery_hash(&request.user_leaf_hash_hex)?,
+    })
+}
+
+fn prepare_request(
+    state: &PublicState,
+    request: &TransactionRequest,
+) -> Result<PreparedPolicy, ApiError> {
+    let decoded = decode_transaction(state, request)?;
+    prepare_policy(
+        &decoded.binding.program,
+        &decoded.psbt,
         request.input_index,
-        &binding.script,
-        binding.network,
-        base_public_key(state),
-        decode_user_key(&request.user_pubkey)?,
-        decode_recovery_hash(&request.user_leaf_hash_hex)?,
+        &decoded.binding.script,
+        decoded.binding.network,
+        state.base_key,
+        decoded.user,
+        decoded.recovery,
     )
-    .map_err(ApiError::execution)?;
-    Ok((psbt, prepared))
+    .map_err(ApiError::execution)
 }
 
 fn witness(request: &TransactionRequest) -> Result<Vec<u8>, ApiError> {
@@ -321,25 +345,25 @@ fn witness(request: &TransactionRequest) -> Result<Vec<u8>, ApiError> {
 }
 
 fn capabilities_internal(state: &SignerState) -> Result<CapabilitiesResponse, ApiError> {
-    let (network, name) = configured_network(state);
+    let (network, name) = configured_network(&state.public);
     let manifest = policy::manifest();
     Ok(CapabilitiesResponse {
         profile: PROFILE_NAME,
         profile_hash: hex::encode(policy::profile_hash()),
         network: name,
         genesis_hash: hex::encode(policy::genesis_hash(network).map_err(ApiError::context)?),
-        base_public_key_hex: base_public_key(state).to_string(),
+        base_public_key_hex: state.public.base_key.to_string(),
         limits: ServiceLimits {
             profile: manifest.limits.clone(),
             max_body_bytes: MAX_BODY_BYTES,
-            max_blocking_jobs: MAX_BLOCKING_JOBS,
+            max_blocking_jobs: state.work.size(),
         },
         manifest,
         provenance: "parent-txid-verified",
     })
 }
 
-fn tweak_internal(state: &SignerState, request: TweakRequest) -> Result<TweakResponse, ApiError> {
+fn tweak_internal(state: &PublicState, request: TweakRequest) -> Result<TweakResponse, ApiError> {
     let binding = decode_binding(
         state,
         &request.profile_hash,
@@ -348,7 +372,7 @@ fn tweak_internal(state: &SignerState, request: TweakRequest) -> Result<TweakRes
         &request.redeem_script_hex,
     )?;
     let cmr = policy_cmr(&binding.program).map_err(ApiError::execution)?;
-    let key = base_public_key(state);
+    let key = state.base_key;
     Ok(TweakResponse {
         profile: PROFILE_NAME,
         profile_hash: hex::encode(policy::profile_hash()),
@@ -374,39 +398,47 @@ fn tweak_internal(state: &SignerState, request: TweakRequest) -> Result<TweakRes
 }
 
 fn prepare_internal(
-    state: &SignerState,
+    state: &PublicState,
     request: TransactionRequest,
 ) -> Result<PrepareResponse, ApiError> {
-    let (_, prepared) = prepare_request(state, &request)?;
     Ok(PrepareResponse {
-        context: prepared.summary(),
+        context: prepare_request(state, &request)?.summary(),
     })
 }
 
 fn evaluate_internal(
-    state: &SignerState,
-    request: TransactionRequest,
-) -> Result<EvaluateResponse, ApiError> {
-    let (_, prepared) = prepare_request(state, &request)?;
-    let evaluation = prepared
-        .evaluate_default(&witness(&request)?)
-        .map_err(ApiError::execution)?;
-    Ok(EvaluateResponse {
-        accepted: true,
-        context: evaluation.context,
-        execution_cost_milliweight: evaluation.cost_milliweight,
-    })
+    state: &PublicState,
+    request: &TransactionRequest,
+) -> Result<EvaluationResult, ApiError> {
+    prepare_request(state, request)?
+        .evaluate_default(&witness(request)?)
+        .map_err(ApiError::execution)
 }
 
+/// Signs a transaction whose policy was accepted by a worker. The context, and so the
+/// signed digest, is rebuilt here from the request. The program is not decoded again.
 fn sign_internal(
     state: &SignerState,
-    request: TransactionRequest,
+    request: &TransactionRequest,
+    authorization: &Authorization,
 ) -> Result<SignResponse, ApiError> {
-    let (mut psbt, prepared) = prepare_request(state, &request)?;
-    let evaluation = prepared
-        .evaluate_default(&witness(&request)?)
-        .map_err(ApiError::execution)?;
-    let context = prepared.context();
+    let DecodedTransaction {
+        binding,
+        mut psbt,
+        user,
+        recovery,
+    } = decode_transaction(&state.public, request)?;
+    let context = Context::new(
+        &psbt,
+        request.input_index,
+        authorization.cmr,
+        &binding.script,
+        binding.network,
+        state.public.base_key,
+        user,
+        recovery,
+    )
+    .map_err(ApiError::context)?;
     let keypair = UntweakedKeypair::from_secret_key(&*state.secp, &state.secret_key).tap_tweak(
         &*state.secp,
         Some(TapNodeHash::from_byte_array(context.signing_commitment())),
@@ -439,66 +471,92 @@ fn sign_internal(
         signature_hex: hex::encode(signature.as_ref()),
         public_key_hex: public_key.to_string(),
         input_index: request.input_index,
-        context: evaluation.context,
-        execution_cost_milliweight: evaluation.cost_milliweight,
+        context: context.summary(),
+        execution_cost_milliweight: authorization.execution_cost_milliweight,
     })
 }
 
-async fn work_response<T: Serialize + Send + 'static>(
-    permit: WorkPermit,
-    operation: &'static str,
-    job: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
-) -> Response {
-    match permit.run(job).await {
-        Ok(Ok(response)) => {
+fn reply<T: Serialize>(operation: &'static str, result: Result<T, ApiError>) -> Reply {
+    match result {
+        Ok(response) => {
             log::info!("[200] Policy {operation} successful");
-            Json(response).into_response()
+            Reply::json(StatusCode::OK, &response)
         }
-        Ok(Err(error)) => error.into_response(),
+        Err(error) => error.into(),
+    }
+}
+
+pub(crate) fn tweak_reply(state: &PublicState, request: TweakRequest) -> Reply {
+    reply("tweak", tweak_internal(state, request))
+}
+
+pub(crate) fn prepare_reply(state: &PublicState, request: TransactionRequest) -> Reply {
+    reply("prepare", prepare_internal(state, request))
+}
+
+pub(crate) fn evaluate_reply(state: &PublicState, request: TransactionRequest) -> Reply {
+    let result = evaluate_internal(state, &request).map(|evaluation| EvaluateResponse {
+        accepted: true,
+        context: evaluation.context,
+        execution_cost_milliweight: evaluation.cost_milliweight,
+    });
+    reply("evaluate", result)
+}
+
+pub(crate) fn authorize_reply(state: &PublicState, request: &TransactionRequest) -> Reply {
+    let result = evaluate_internal(state, request).map(|evaluation| Authorization {
+        cmr: evaluation.cmr.to_byte_array(),
+        execution_cost_milliweight: evaluation.cost_milliweight,
+    });
+    reply("authorize", result)
+}
+
+pub(crate) fn sign_reply(
+    state: &SignerState,
+    request: &TransactionRequest,
+    authorization: &Authorization,
+) -> Reply {
+    reply("sign", sign_internal(state, request, authorization))
+}
+
+pub async fn capabilities(State(state): State<SignerState>, permit: WorkPermit) -> Response {
+    let job = move || reply("capabilities", capabilities_internal(&state));
+    match permit.run(job).await {
+        Ok(reply) => reply.into_response(),
         Err(error) => error.into_response(),
     }
 }
 
-pub async fn capabilities(State(state): State<SignerState>, permit: WorkPermit) -> Response {
-    work_response(permit, "capabilities", move || {
-        capabilities_internal(&state)
-    })
-    .await
-}
-
 pub async fn tweak(
     State(state): State<SignerState>,
-    permit: WorkPermit,
+    _: WorkAvailable,
     Json(request): Json<TweakRequest>,
 ) -> Response {
-    work_response(permit, "tweak", move || tweak_internal(&state, request)).await
+    worker::dispatch(state, Job::BitcoinTweak(request)).await
 }
 
 pub async fn prepare(
     State(state): State<SignerState>,
-    permit: WorkPermit,
+    _: WorkAvailable,
     Json(request): Json<TransactionRequest>,
 ) -> Response {
-    work_response(permit, "prepare", move || prepare_internal(&state, request)).await
+    worker::dispatch(state, Job::BitcoinPrepare(request)).await
 }
 
 pub async fn evaluate(
     State(state): State<SignerState>,
-    permit: WorkPermit,
+    _: WorkAvailable,
     Json(request): Json<TransactionRequest>,
 ) -> Response {
-    work_response(permit, "evaluate", move || {
-        evaluate_internal(&state, request)
-    })
-    .await
+    worker::dispatch(state, Job::BitcoinEvaluate(request)).await
 }
 
 pub async fn sign(
     State(state): State<SignerState>,
-    permit: WorkPermit,
+    _: WorkAvailable,
     Json(request): Json<TransactionRequest>,
 ) -> Response {
-    work_response(permit, "sign", move || sign_internal(&state, request)).await
+    worker::dispatch(state, Job::Authorize(SignRequest::Bitcoin(request))).await
 }
 
 #[cfg(test)]

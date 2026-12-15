@@ -17,4 +17,7 @@ pub enum Commands {
         #[arg(short, long, default_value = "config.toml")]
         config: PathBuf,
     },
+    /// Run one job from stdin; started by the service itself
+    #[command(hide = true)]
+    Worker,
 }

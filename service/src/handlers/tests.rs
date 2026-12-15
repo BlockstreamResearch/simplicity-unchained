@@ -9,7 +9,13 @@ use simplicity::{ConstructNode, node::CoreConstructible, types};
 use tower::ServiceExt;
 
 fn test_state() -> SignerState {
-    SignerState::new(&hex::encode([0xcd; 32]), BitcoinNetwork::Testnet4).unwrap()
+    SignerState::new(
+        &hex::encode([0xcd; 32]),
+        BitcoinNetwork::Testnet4,
+        Default::default(),
+        WorkPool::for_tests(),
+    )
+    .unwrap()
 }
 
 pub(super) async fn post_json(
@@ -50,10 +56,7 @@ const POLICY_POST_PATHS: [&str; 4] = [
 #[tokio::test]
 async fn legacy_routes_are_not_available_even_when_workers_are_busy() {
     let state = test_state();
-    let slots = [
-        Arc::clone(&state.work_slots).acquire_owned().await.unwrap(),
-        Arc::clone(&state.work_slots).acquire_owned().await.unwrap(),
-    ];
+    let slots = state.work.fill();
     for path in [
         "/simplicity-unchained/tweak",
         "/simplicity-unchained/sign/psbt",
@@ -79,10 +82,7 @@ async fn legacy_routes_are_not_available_even_when_workers_are_busy() {
 #[tokio::test]
 async fn cpu_admission_is_shared_and_precedes_json_extraction() {
     let state = test_state();
-    let slots = [
-        Arc::clone(&state.work_slots).acquire_owned().await.unwrap(),
-        Arc::clone(&state.work_slots).acquire_owned().await.unwrap(),
-    ];
+    let slots = state.work.fill();
     for path in POLICY_POST_PATHS {
         let response = routes(state.clone())
             .oneshot(Request::post(path).body(Body::empty()).unwrap())
@@ -113,7 +113,7 @@ async fn cpu_admission_is_shared_and_precedes_json_extraction() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(state.work_slots.available_permits(), MAX_BLOCKING_JOBS);
+    state.work.assert_idle();
 }
 
 #[tokio::test]
@@ -122,12 +122,12 @@ async fn malformed_requests_release_admission_slots() {
     for path in POLICY_POST_PATHS {
         let response = post_json(&state, path, json!({})).await;
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(state.work_slots.available_permits(), MAX_BLOCKING_JOBS);
+        state.work.assert_idle();
     }
 }
 
 #[tokio::test]
-async fn stalled_body_hits_request_deadline_and_releases_slot() {
+async fn stalled_bodies_never_hold_slots_and_hit_the_request_deadline() {
     use axum::body::{Bytes, HttpBody};
     use std::{
         convert::Infallible,
@@ -147,19 +147,31 @@ async fn stalled_body_hits_request_deadline_and_releases_slot() {
             Poll::Pending
         }
     }
-    let state = test_state();
-    let response = tokio::time::timeout(
-        Duration::from_secs(6),
-        routes(state.clone()).oneshot(
-            Request::post("/simplicity-unchained/policy/bitcoin/tweak")
-                .header("content-type", "application/json")
-                .body(Body::new(StalledBody))
-                .unwrap(),
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-    assert_eq!(state.work_slots.available_permits(), MAX_BLOCKING_JOBS);
+    let state = SignerState {
+        work: WorkPool::new(2, Duration::from_millis(100)),
+        ..test_state()
+    };
+    let stalled: Vec<_> = (0..state.work.size() * 2)
+        .map(|_| {
+            tokio::spawn(
+                routes(state.clone()).oneshot(
+                    Request::post("/simplicity-unchained/policy/bitcoin/tweak")
+                        .header("content-type", "application/json")
+                        .body(Body::new(StalledBody))
+                        .unwrap(),
+                ),
+            )
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    state.work.assert_idle();
+    for request in stalled {
+        let response = tokio::time::timeout(Duration::from_secs(8), request)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    }
+    state.work.assert_idle();
 }

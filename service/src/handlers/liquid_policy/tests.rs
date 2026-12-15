@@ -14,6 +14,7 @@ use common::*;
 use policy::elements::{
     encode::{deserialize, serialize},
     pset::PartiallySignedTransaction,
+    secp256k1_zkp::Secp256k1,
 };
 use tower::ServiceExt;
 
@@ -21,6 +22,8 @@ fn state(f: &Fixture) -> SignerState {
     SignerState::new(
         &hex::encode(f.base_secret.secret_bytes()),
         simplicity_unchained_core::BitcoinNetwork::Testnet4,
+        f.network,
+        crate::work::WorkPool::for_tests(),
     )
     .unwrap()
 }

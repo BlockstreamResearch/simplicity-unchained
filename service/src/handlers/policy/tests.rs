@@ -35,7 +35,13 @@ use crate::handlers::routes;
 const PREFIX: &str = "/simplicity-unchained/policy/bitcoin";
 
 fn state() -> SignerState {
-    SignerState::new(&hex::encode([0xcd; 32]), BitcoinNetwork::Testnet).unwrap()
+    SignerState::new(
+        &hex::encode([0xcd; 32]),
+        BitcoinNetwork::Testnet,
+        Default::default(),
+        crate::work::WorkPool::for_tests(),
+    )
+    .unwrap()
 }
 
 fn unit_program() -> String {
@@ -428,8 +434,5 @@ async fn over_cost_policy_rejects_without_a_success_shaped_signature() {
     let error = body(response).await;
     assert_eq!(error["code"], "execution_limit");
     assert!(error.get("signature_hex").is_none());
-    assert_eq!(
-        state.work_slots.available_permits(),
-        crate::work::MAX_BLOCKING_JOBS
-    );
+    state.work.assert_idle();
 }
