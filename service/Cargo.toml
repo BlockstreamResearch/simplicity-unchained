@@ -8,6 +8,8 @@ axum = "0.8.8"
 base64 = "0.22"
 clap = { workspace = true }
 hex = { workspace = true }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 libc = "0.2"
 log = "0.4.29"
 serde = { workspace = true }

@@ -1361,6 +1361,8 @@ dependencies = [
  "core",
  "hex",
  "http-body",
+ "hyper",
+ "hyper-util",
  "libc",
  "log",
  "serde",

@@ -14,7 +14,7 @@ use std::{
     net::{SocketAddr, TcpStream},
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -95,7 +95,7 @@ impl ServiceClient {
         let mut stream = self.connect();
         write!(
             stream,
-            "{method} /simplicity-unchained/policy/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+            "{method} /simplicity-unchained/policy/{path} HTTP/1.1\r\nHost: localhost\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
@@ -269,6 +269,33 @@ fn clients_looping_endless_programs_do_not_starve_other_requests() {
         assert!(served >= 7, "{statuses:?}");
     });
     service.assert_available();
+}
+
+#[test]
+fn stalled_clients_do_not_block_requests_and_are_disconnected() {
+    let mut service = Service::start(&KEY, "");
+    let started = Instant::now();
+    let mut stalled = Vec::new();
+    for partial in [
+        "POST /simplicity-unchained/policy/bitcoin/sign HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{",
+        "GET /simplicity-unchained/version HTTP/1.1\r\nHost: localhost\r\nX-Partial: ",
+        "",
+    ] {
+        for _ in 0..4 {
+            let mut stream = service.connect();
+            stream.write_all(partial.as_bytes()).unwrap();
+            stalled.push(stream);
+        }
+    }
+    thread::sleep(Duration::from_millis(200));
+    service.assert_available();
+    assert!(started.elapsed() < Duration::from_secs(4));
+    for mut stream in stalled {
+        // Panics on a read timeout, that is, if the service keeps the connection open.
+        stream.read_to_end(&mut Vec::new()).unwrap();
+    }
+    assert!(started.elapsed() < Duration::from_secs(14));
 }
 
 #[test]

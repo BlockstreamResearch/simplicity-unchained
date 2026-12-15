@@ -1,6 +1,7 @@
 mod cli;
 mod config;
 mod handlers;
+mod server;
 mod work;
 mod worker;
 
@@ -77,7 +78,6 @@ async fn start(config_path: PathBuf) -> Result<(), String> {
         .map_err(|e| format!("Failed to read the listening address: {e}"))?;
     info!("Starting service on {address}...");
 
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| format!("Server error: {}", e))
+    server::serve(listener, app).await;
+    Ok(())
 }
