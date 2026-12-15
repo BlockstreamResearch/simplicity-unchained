@@ -181,6 +181,13 @@ fn sign_internal(
         .map_err(|e| e.to_string())?;
     let sig = policy::add_signature(&context, &mut pset, pair.secret_key(), true)
         .map_err(|e| e.to_string())?;
+    super::log_signature(
+        public.liquid_network.name(),
+        context.tx().txid(),
+        r.input_index,
+        context.cooperative().service_pubkey,
+        authorization,
+    );
     Ok(
         json!({"pset_hex":hex::encode(serialize(&pset)),"signature_hex":hex::encode(sig.sig.as_ref()),"public_key_hex":context.cooperative().service_pubkey.to_string(),"input_index":r.input_index,"context":context.summary(),"execution_cost_milliweight":authorization.execution_cost_milliweight}),
     )
@@ -188,10 +195,14 @@ fn sign_internal(
 fn to_reply(result: Result<Value>) -> Reply {
     match result {
         Ok(body) => Reply::json(StatusCode::OK, &body),
-        Err(error) => Reply::json(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &json!({"error":error,"code":"invalid_liquid_policy"}),
-        ),
+        Err(error) => {
+            // Debug formatting escapes line breaks that a request could contain.
+            log::warn!("[422] Liquid policy request rejected: {error:?}");
+            Reply::json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &json!({"error":error,"code":"invalid_liquid_policy"}),
+            )
+        }
     }
 }
 pub(crate) fn prepare_reply(state: &PublicState, r: &TransactionRequest) -> Reply {

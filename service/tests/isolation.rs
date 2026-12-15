@@ -80,6 +80,30 @@ impl Service {
             assert_eq!(self.tweak(profile, &UNIT_PROGRAM).0, 200);
         }
     }
+
+    /// Stops the service and checks that its log records the one `signed` response.
+    fn assert_one_signature_logged(&mut self, network: &str, txid: &str, signed: &Value) {
+        let log = self.process.stop(Duration::from_secs(5));
+        let records: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("Signed transaction"))
+            .collect();
+        assert_eq!(records.len(), 1, "{log}");
+        let text = |value: &Value| value.as_str().unwrap().to_owned();
+        for expected in [
+            format!("network={network} "),
+            format!("txid={txid} "),
+            "input=0 ".to_owned(),
+            format!("cmr={} ", text(&signed["context"]["cmr"])),
+            format!("public_key={} ", text(&signed["public_key_hex"])),
+            format!(
+                "execution_cost_milliweight={}",
+                signed["execution_cost_milliweight"]
+            ),
+        ] {
+            assert!(records[0].contains(&expected), "{expected}: {}", records[0]);
+        }
+    }
 }
 
 impl ServiceClient {
@@ -351,7 +375,7 @@ fn bitcoin_operations_work_through_workers() {
     )
     .unwrap();
 
-    let service = Service::start(&KEY, SLOW_WORKERS);
+    let mut service = Service::start(&KEY, SLOW_WORKERS);
     let signed = service.assert_policy_operations(
         "bitcoin",
         &json!({
@@ -376,6 +400,11 @@ fn bitcoin_operations_work_through_workers() {
         &expected.context().service_pubkey(),
     )
     .unwrap();
+    service.assert_one_signature_logged(
+        "testnet4",
+        &psbt.unsigned_tx.compute_txid().to_string(),
+        &signed,
+    );
 }
 
 #[test]
@@ -394,7 +423,7 @@ fn liquid_operations_work_through_workers() {
         fixture.recovery,
     )
     .unwrap();
-    let service = Service::start(&fixture.base_secret.secret_bytes(), SLOW_WORKERS);
+    let mut service = Service::start(&fixture.base_secret.secret_bytes(), SLOW_WORKERS);
     let signed = service.assert_policy_operations(
         "liquid",
         &json!({
@@ -414,6 +443,11 @@ fn liquid_operations_work_through_workers() {
     // Checks every signature in the PSET against the locally derived key and sighash.
     expected.context().revalidate(&pset).unwrap();
     assert_eq!(pset.inputs()[0].tap_script_sigs.len(), 1);
+    service.assert_one_signature_logged(
+        fixture.network.name(),
+        &expected.context().tx().txid().to_string(),
+        &signed,
+    );
 }
 
 #[test]

@@ -454,6 +454,13 @@ fn sign_internal(
         .secp
         .verify_schnorr(&signature, &message, &public_key)
         .map_err(ApiError::internal)?;
+    super::log_signature(
+        configured_network(&state.public).1,
+        context.tx().compute_txid(),
+        request.input_index,
+        public_key,
+        authorization,
+    );
     let input = &mut psbt.inputs[request.input_index];
     input.tap_script_sigs.insert(
         (public_key, context.cooperative_leaf_hash()),

@@ -15,7 +15,10 @@ use simplicity::elements::secp256k1_zkp::{All, Keypair, Secp256k1, SecretKey, XO
 use simplicity_unchained_core::BitcoinNetwork;
 use simplicity_unchained_policy::liquid;
 
-use crate::work::{MAX_BODY_BYTES, WorkPool};
+use crate::{
+    work::{MAX_BODY_BYTES, WorkPool},
+    worker::Authorization,
+};
 
 async fn version() -> impl IntoResponse {
     Json(json!({ "version": env!("CARGO_PKG_VERSION") }))
@@ -70,6 +73,23 @@ pub fn routes(signer_state: SignerState) -> Router {
         ))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(signer_state)
+}
+
+/// Records a signature for auditing. Every value is derived by the service, so a client
+/// cannot inject text into the log.
+fn log_signature(
+    network: &str,
+    txid: impl std::fmt::Display,
+    input_index: usize,
+    public_key: XOnlyPublicKey,
+    authorization: &Authorization,
+) {
+    log::info!(
+        "Signed transaction: network={network} txid={txid} input={input_index} cmr={} \
+         public_key={public_key} execution_cost_milliweight={}",
+        hex::encode(authorization.cmr),
+        authorization.execution_cost_milliweight,
+    );
 }
 
 /// What policy operations need. Contains no secrets, so it can be given to a worker.
