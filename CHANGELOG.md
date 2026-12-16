@@ -1,6 +1,6 @@
 # Changelog
 
-## Crates 0.2.1 (unreleased)
+## 0.2.1 (2026-12-16)
 
 - The SDK and its crates are on crates.io.
 - `jet_plugin_abi` is now the package `simplicity-unchained-jet-abi`. Plugins keep importing it as `jet_plugin_abi`.
