@@ -1,0 +1,19 @@
+[package]
+name = "bdk-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# The wallet.
+bdk_esplora = { version = "0.22.3", default-features = false, features = ["std", "blocking-https-native"] }
+bdk_wallet = "3.2.1"
+
+# The policy and the co-signing service.
+simplicity-unchained-client = { path = "../../client" }
+
+# Saving the keys in a file.
+getrandom = "0.2"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -33,11 +33,12 @@ cargo build --locked --release -p service -p cli
 | Directory | Contents |
 | --- | --- |
 | [`service`](service/README.md) | Co-signing service |
-| [`client`](client/README.md) | Rust SDK |
+| [`client`](client/README.md) | Rust SDK, for BDK wallets and Liquid |
 | [`cli`](cli/README.md) | Command-line client |
 | [`policy`](policy/README.md) | Contract derivation, transaction checks and policy evaluation, with their specification |
 | [`core`](core/README.md) | Loader for custom jet plugins |
 | `jet_plugin_abi` | Interface that plugins implement |
+| [`examples/bdk`](examples/bdk/README.md) | A BDK wallet with a contract added to it |
 
 ## Credits
 

@@ -10,6 +10,8 @@ members = [
     "plugin_tests/native_jets/liquid",
     "service",
 ]
+# Examples are projects of their own.
+exclude = ["examples"]
 
 [workspace.dependencies]
 simplicity-lang = { version = "0.10.0", features = ["base64", "serde"] }
