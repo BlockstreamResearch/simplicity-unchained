@@ -1,6 +1,6 @@
 [package]
 name = "cli"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [[bin]]
@@ -10,10 +10,14 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0"
 clap = { workspace = true }
-core = { path = "../core" }
-simplicity-unchained-policy = { path = "../policy" }
-simplicity-lang = { workspace = true }
 hex = { workspace = true }
-reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "native-tls", "charset", "system-proxy"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+simplicity-unchained-client = { path = "../client", features = ["plugins"] }
+
+[dev-dependencies]
+native_jets_bitcoin = { path = "../plugin_tests/native_jets/bitcoin" }
+native_jets_liquid = { path = "../plugin_tests/native_jets/liquid" }
+simplicityhl = { workspace = true }
+simplicity-unchained-policy = { path = "../policy" }
+tempfile = "3"

@@ -28,6 +28,9 @@ pub struct ServiceConfig {
     /// Concurrent worker processes. Defaults to the number of available CPUs.
     pub worker_slots: Option<usize>,
     pub worker_timeout_ms: Option<u64>,
+    /// Native plugin with custom jets. It runs in workers, which have the rights of the
+    /// service's user, so the operator must trust it.
+    pub jet_plugin: Option<PathBuf>,
 }
 
 impl ServiceConfig {

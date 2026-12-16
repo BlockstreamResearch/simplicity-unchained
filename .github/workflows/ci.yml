@@ -28,7 +28,7 @@ jobs:
           toolchain: 1.92.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --all-targets
-      - run: cargo test --workspace
+      - run: cargo test --workspace --all-features
 
   clippy:
     name: Clippy
@@ -40,7 +40,20 @@ jobs:
           toolchain: 1.92.0
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  wasm:
+    name: SDK for WebAssembly
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.92.0
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p simplicity-unchained-client --no-default-features --target wasm32-unknown-unknown
+      - run: cargo check -p simplicity-unchained-client --no-default-features --features async --target wasm32-unknown-unknown
 
   docker:
     name: Docker image

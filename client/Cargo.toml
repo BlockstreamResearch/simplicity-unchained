@@ -1,0 +1,47 @@
+[package]
+name = "simplicity-unchained-client"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.92"
+description = "SDK for Simplicity Unchained: add Simplicity policies to Bitcoin and Liquid wallets"
+license = "CC0-1.0"
+repository = "https://github.com/BlockstreamResearch/simplicity-unchained"
+readme = "README.md"
+keywords = ["bitcoin", "liquid", "simplicity", "taproot", "cosigner"]
+categories = ["cryptography::cryptocurrencies"]
+
+[lib]
+name = "simplicity_unchained_client"
+path = "src/lib.rs"
+
+[features]
+default = ["blocking", "rustls"]
+# Blocking HTTP clients: `Cosigner` and `Esplora`.
+blocking = ["dep:reqwest", "reqwest/blocking"]
+# Async HTTP client: `AsyncCosigner`.
+async = ["dep:reqwest"]
+rustls = ["reqwest?/rustls-tls"]
+native-tls = ["reqwest?/native-tls"]
+# Custom jets from native plugins: `JetPlugin`. Not available for WebAssembly.
+plugins = ["dep:simplicity-unchained-core", "simplicity-unchained-policy/plugins"]
+
+[dependencies]
+simplicity-unchained-policy = { path = "../policy", version = "0.2.0" }
+simplicity-unchained-core = { path = "../core", version = "0.2.0", optional = true, features = ["compiler"] }
+simplicityhl = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+reqwest = { version = "0.12.28", optional = true, default-features = false, features = ["charset"] }
+
+[dev-dependencies]
+native_jets_bitcoin = { path = "../plugin_tests/native_jets/bitcoin" }
+native_jets_liquid = { path = "../plugin_tests/native_jets/liquid" }
+bdk_wallet = { version = "3.2.1", features = ["test-utils"] }
+bitcoinconsensus = "0.106"
+elements-miniscript = "0.5"
+
+[[test]]
+name = "plugins"
+required-features = ["plugins"]

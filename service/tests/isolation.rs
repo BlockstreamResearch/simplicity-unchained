@@ -1,15 +1,15 @@
 //! Runs hostile requests against the real service binary, including its worker processes.
 
 mod common;
-#[allow(dead_code)]
-mod liquid_fixture {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../policy/tests/common/liquid.rs"
-    ));
-}
+#[path = "../../policy/tests/common/mod.rs"]
+mod contracts;
+#[path = "../../client/tests/liquid_coins/mod.rs"]
+mod liquid_coins;
+#[path = "../../client/tests/plugin_files/mod.rs"]
+mod plugin_files;
 
 use std::{
+    collections::BTreeMap,
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
     sync::atomic::{AtomicBool, Ordering},
@@ -17,21 +17,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{ServiceProcess, configuration, test_directory, write_configuration};
+use contracts::{ACCOUNT, SERVICE, USER, contract};
+use liquid_coins::{LiquidWallet, usdt};
 use serde_json::{Value, json};
-use simplicity::bitcoin::{
-    Amount, OutPoint, Psbt, ScriptBuf, TapNodeHash, Transaction, TxIn, TxOut, XOnlyPublicKey,
-    absolute::LockTime,
-    hashes::Hash,
-    key::Keypair,
-    secp256k1::{Message, Secp256k1, SecretKey, schnorr::Signature},
-    transaction::Version,
+use simplicity_unchained_client::{
+    AccountKey, AsyncCosigner, Chain, CheckedSpend, Contract, ContractSpec, Cosigner, Error,
+    Network, Path, Policy, Summary,
+    bitcoin::{self, Amount, OutPoint, SpendBuilder, Txid},
+    kernel::simplicity::{
+        base64::{Engine as _, engine::general_purpose::STANDARD},
+        bitcoin::hashes::Hash,
+    },
 };
-use simplicity_unchained_core::policy::PreparedPolicy;
-use simplicity_unchained_policy::{self as policy, bitcoin::Network, liquid};
 
-const KEY: [u8; 32] = [0xcd; 32];
+const KEY: [u8; 32] = [SERVICE; 32];
+const BITCOIN: Network = Network::Testnet4;
+const LIQUID: Network = Network::LiquidTestnet;
 
 struct Service {
     process: ServiceProcess,
@@ -74,35 +76,33 @@ impl Service {
             self.process.0.try_wait().unwrap().is_none(),
             "service exited"
         );
-        for profile in ["bitcoin", "liquid"] {
-            let (status, _) = self.request("GET", &format!("{profile}/capabilities"), "");
-            assert_eq!(status, 200);
-            assert_eq!(self.tweak(profile, &UNIT_PROGRAM).0, 200);
+        for network in [BITCOIN, LIQUID] {
+            let path = format!("{}/capabilities", network.chain());
+            assert_eq!(self.request("GET", &path, "").0, 200);
+            assert_eq!(self.derive(network, &UNIT_PROGRAM).0, 200);
         }
     }
 
-    /// Stops the service and checks that its log records the one `signed` response.
-    fn assert_one_signature_logged(&mut self, network: &str, txid: &str, signed: &Value) {
+    /// Stops the service and checks that its log records one signature per contract input.
+    fn assert_signatures_logged(&mut self, contract: &Contract, summary: &Summary) {
         let log = self.process.stop(Duration::from_secs(5));
         let records: Vec<_> = log
             .lines()
             .filter(|line| line.contains("Signed transaction"))
             .collect();
-        assert_eq!(records.len(), 1, "{log}");
-        let text = |value: &Value| value.as_str().unwrap().to_owned();
-        for expected in [
-            format!("network={network} "),
-            format!("txid={txid} "),
-            "input=0 ".to_owned(),
-            format!("cmr={} ", text(&signed["context"]["cmr"])),
-            format!("public_key={} ", text(&signed["public_key_hex"])),
-            format!(
-                "execution_cost_milliweight={}",
-                signed["execution_cost_milliweight"]
-            ),
-        ] {
-            assert!(records[0].contains(&expected), "{expected}: {}", records[0]);
+        let own = summary.inputs.iter().filter(|input| input.path.is_some());
+        assert_eq!(records.len(), own.count(), "{log}");
+        for (index, record) in records.iter().enumerate() {
+            for expected in [
+                format!("network={} ", contract.network()),
+                format!("txid={} ", summary.txid),
+                format!("input={index} "),
+                format!("cmr={} ", contract.cmr()),
+            ] {
+                assert!(record.contains(&expected), "{expected}: {record}");
+            }
         }
+        assert!(!log.contains(&hex::encode(KEY)));
     }
 }
 
@@ -119,7 +119,7 @@ impl ServiceClient {
         let mut stream = self.connect();
         write!(
             stream,
-            "{method} /simplicity-unchained/policy/{path} HTTP/1.1\r\nHost: localhost\r\n\
+            "{method} /simplicity-unchained/{path} HTTP/1.1\r\nHost: localhost\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
@@ -131,46 +131,16 @@ impl ServiceClient {
         (status, serde_json::from_str(body).unwrap())
     }
 
-    fn tweak(&self, profile: &str, program: &[u8]) -> (u16, Value) {
-        let (hash, network) = match profile {
-            "bitcoin" => (policy::profile_hash(), "testnet4"),
-            _ => (liquid::profile_hash(), "liquidtestnet"),
-        };
-        let body = json!({
-            "profile_hash": hex::encode(hash),
-            "network": network,
-            "program": STANDARD.encode(program),
-            "redeem_script_hex": "",
-        });
-        self.request("POST", &format!("{profile}/tweak"), &body.to_string())
+    /// Asks the service to derive a contract with this program.
+    fn derive(&self, network: Network, program: &[u8]) -> (u16, Value) {
+        let mut spec = contracts::spec(network, "fn main() {}");
+        spec.program = STANDARD.encode(program);
+        let body = json!({ "contract": spec }).to_string();
+        self.request("POST", &format!("{}/contract", network.chain()), &body)
     }
 
-    /// Checks every transaction operation and returns the `sign` response.
-    fn assert_policy_operations(&self, profile: &str, body: &Value, context: &Value) -> Value {
-        let request = |operation: &str, body: &Value| {
-            self.request("POST", &format!("{profile}/{operation}"), &body.to_string())
-        };
-        let mut rejected = body.clone();
-        rejected["user_leaf_hash_hex"] = json!(hex::encode([0x99; 32]));
-        for operation in ["prepare", "evaluate", "sign"] {
-            let (status, error) = request(operation, &rejected);
-            assert_eq!(status, 422, "{operation}: {error}");
-            assert!(error.get("signature_hex").is_none());
-        }
-        let [prepared, evaluated, signed] = ["prepare", "evaluate", "sign"].map(|operation| {
-            let (status, reply) = request(operation, body);
-            assert_eq!(status, 200, "{operation}: {reply}");
-            assert_eq!(&reply["context"], context, "{operation}");
-            reply
-        });
-        assert!(prepared.get("execution_cost_milliweight").is_none());
-        assert_eq!(evaluated["accepted"], true);
-        assert!(evaluated.get("signature_hex").is_none());
-        assert_eq!(
-            signed["execution_cost_milliweight"],
-            evaluated["execution_cost_milliweight"]
-        );
-        signed
+    fn origin(&self) -> String {
+        format!("http://{}", self.address)
     }
 }
 
@@ -251,8 +221,8 @@ fn exponential_program() -> Vec<u8> {
 fn programs_that_crash_the_decoder_fail_only_their_own_request() {
     let mut service = Service::start(&KEY, SLOW_WORKERS);
     let program = deeply_nested_program();
-    for profile in ["bitcoin", "liquid"] {
-        let (status, error) = service.tweak(profile, &program);
+    for network in [BITCOIN, LIQUID] {
+        let (status, error) = service.derive(network, &program);
         // A slow machine can reach the deadline before the overflow.
         assert!(
             (status == 422 && error["code"] == "resource_limit") || status == 504,
@@ -275,7 +245,7 @@ fn clients_looping_endless_programs_do_not_starve_other_requests() {
         for _ in 0..ATTACKERS {
             scope.spawn(|| {
                 while attacking.load(Ordering::Relaxed) {
-                    let status = service.tweak("bitcoin", &program).0;
+                    let status = service.derive(BITCOIN, &program).0;
                     // Under memory pressure the worker can be stopped before the deadline.
                     assert!([504, 422].contains(&status), "{status}");
                 }
@@ -283,7 +253,7 @@ fn clients_looping_endless_programs_do_not_starve_other_requests() {
         }
         thread::sleep(Duration::from_millis(100));
         let statuses: Vec<_> = (0..10)
-            .map(|_| service.tweak("liquid", &UNIT_PROGRAM).0)
+            .map(|_| service.derive(LIQUID, &UNIT_PROGRAM).0)
             .collect();
         attacking.store(false, Ordering::Relaxed);
         // Every request must get its turn. On an overloaded machine, a few can still miss
@@ -301,7 +271,7 @@ fn stalled_clients_do_not_block_requests_and_are_disconnected() {
     let started = Instant::now();
     let mut stalled = Vec::new();
     for partial in [
-        "POST /simplicity-unchained/policy/bitcoin/sign HTTP/1.1\r\nHost: localhost\r\n\
+        "POST /simplicity-unchained/bitcoin/sign HTTP/1.1\r\nHost: localhost\r\n\
          Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{",
         "GET /simplicity-unchained/version HTTP/1.1\r\nHost: localhost\r\nX-Partial: ",
         "",
@@ -322,132 +292,200 @@ fn stalled_clients_do_not_block_requests_and_are_disconnected() {
     assert!(started.elapsed() < Duration::from_secs(14));
 }
 
-#[test]
-fn bitcoin_operations_work_through_workers() {
-    let secp = Secp256k1::new();
-    let x_only = |secret: [u8; 32]| -> XOnlyPublicKey {
-        Keypair::from_secret_key(&secp, &SecretKey::from_slice(&secret).unwrap())
-            .x_only_public_key()
-            .0
-    };
-    let (base, user) = (x_only(KEY), x_only([0x33; 32]));
-    let recovery = TapNodeHash::from_byte_array([0x42; 32]);
-    let cmr = simplicity_unchained_core::policy::policy_cmr(&UNIT_PROGRAM).unwrap();
-    let funding = policy::cooperative_output(
-        base,
-        cmr.to_byte_array(),
-        &[],
-        Network::Testnet4,
-        user,
-        recovery,
-    )
-    .unwrap();
-    let transaction = |previous_output, value, script_pubkey| Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output,
-            ..TxIn::default()
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey,
-        }],
-    };
-    let parent = transaction(OutPoint::null(), 100_000, funding.script_pubkey);
-    let mut psbt = Psbt::from_unsigned_tx(transaction(
-        OutPoint::new(parent.compute_txid(), 0),
-        90_000,
-        ScriptBuf::new_p2tr(&secp, user, None),
-    ))
-    .unwrap();
-    psbt.inputs[0].witness_utxo = Some(parent.output[0].clone());
-    psbt.inputs[0].non_witness_utxo = Some(parent);
-    let expected = PreparedPolicy::new(
-        &UNIT_PROGRAM,
-        &psbt,
-        0,
-        &[],
-        Network::Testnet4,
-        base,
-        user,
-        recovery,
-    )
-    .unwrap();
+const FEE_POLICY: &str = "fn main() { assert!(jet::le_64(jet::fee(), 1000)); }";
+const LIQUID_POLICY: &str = "fn main() {
+    let lbtc: ExplicitAsset = 0x499a818545f6bae39fc03b637f2a4e1e64e590cac1bc3a6f6d71aa4443654c14;
+    assert!(jet::le_64(jet::total_fee(lbtc), 1000));
+}";
+const NONE: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
 
-    let mut service = Service::start(&KEY, SLOW_WORKERS);
-    let signed = service.assert_policy_operations(
-        "bitcoin",
-        &json!({
-            "profile_hash": hex::encode(policy::profile_hash()),
-            "network": "testnet4",
-            "program": STANDARD.encode(UNIT_PROGRAM),
-            "redeem_script_hex": "",
-            "psbt_hex": hex::encode(psbt.serialize()),
-            "input_index": 0,
-            "user_pubkey": user.to_string(),
-            "user_leaf_hash_hex": hex::encode(recovery.to_byte_array()),
-            "witness": "",
-        }),
-        &serde_json::to_value(expected.summary()).unwrap(),
-    );
-    let signature =
-        Signature::from_slice(&hex::decode(signed["signature_hex"].as_str().unwrap()).unwrap())
-            .unwrap();
-    secp.verify_schnorr(
-        &signature,
-        &Message::from_digest(expected.context().sighash()),
-        &expected.context().service_pubkey(),
-    )
-    .unwrap();
-    service.assert_one_signature_logged(
-        "testnet4",
-        &psbt.unsigned_tx.compute_txid().to_string(),
-        &signed,
-    );
+fn bitcoin_spend(contract: &Contract, pay: u64) -> bitcoin::Spend {
+    let coins = [Path::receive(1), Path::change(2)].map(|path| bitcoin::Coin {
+        outpoint: OutPoint::new(Txid::from_byte_array([path.index as u8; 32]), 0),
+        path,
+        value: Amount::from_sat(50_000),
+    });
+    let address = bitcoin::address(contract, Path::receive(9)).unwrap();
+    let psbt = SpendBuilder::new(contract, coins)
+        .pay(&address, Amount::from_sat(pay))
+        .build()
+        .unwrap();
+    bitcoin::Spend::new(contract, psbt).unwrap()
 }
 
 #[test]
-fn liquid_operations_work_through_workers() {
-    use liquid::elements::encode::{deserialize, serialize};
+fn the_sdk_cosigns_bitcoin_transactions() {
+    let mut service = Service::start(&KEY, SLOW_WORKERS);
+    let contract = contract(BITCOIN, FEE_POLICY);
+    let cosigner = Cosigner::new(&service.origin()).unwrap();
+    cosigner.check(&contract).unwrap();
+    let mut spend = cosigner
+        .cosign(&contract, bitcoin_spend(&contract, 99_500), &NONE)
+        .unwrap();
+    let user = AccountKey::from_seed(&[USER; 32], BITCOIN, ACCOUNT).unwrap();
+    user.sign(&mut spend).unwrap();
+    spend.finalize().unwrap();
+    service.assert_signatures_logged(&contract, spend.summary());
+}
 
-    let fixture = liquid_fixture::Fixture::new();
-    let expected = liquid::PreparedPolicy::new(
-        &fixture.program,
-        &fixture.pset,
-        0,
-        &fixture.data,
-        fixture.network,
-        fixture.base,
-        fixture.user,
-        fixture.recovery,
-    )
-    .unwrap();
-    let mut service = Service::start(&fixture.base_secret.secret_bytes(), SLOW_WORKERS);
-    let signed = service.assert_policy_operations(
-        "liquid",
-        &json!({
-            "profile_hash": hex::encode(liquid::profile_hash()),
-            "network": fixture.network.name(),
-            "program": STANDARD.encode(&fixture.program),
-            "redeem_script_hex": hex::encode(&fixture.data),
-            "pset_hex": hex::encode(serialize(&fixture.pset)),
-            "input_index": 0,
-            "user_pubkey": fixture.user.to_string(),
-            "user_leaf_hash_hex": hex::encode(fixture.recovery.to_byte_array()),
-            "witness": "",
-        }),
-        &serde_json::to_value(expected.summary()).unwrap(),
+#[tokio::test]
+async fn the_async_client_works_too() {
+    let service = Service::start(&KEY, SLOW_WORKERS);
+    let contract = contract(BITCOIN, FEE_POLICY);
+    let cosigner = AsyncCosigner::new(&service.origin()).unwrap();
+    cosigner.check(&contract).await.unwrap();
+    let spend = bitcoin_spend(&contract, 99_500);
+    cosigner.cosign(&contract, spend, &NONE).await.unwrap();
+}
+
+#[test]
+fn the_sdk_cosigns_liquid_transactions() {
+    let mut service = Service::start(&KEY, SLOW_WORKERS);
+    let wallet = LiquidWallet::new(contract(LIQUID, LIQUID_POLICY));
+    let cosigner = Cosigner::new(&service.origin()).unwrap();
+    cosigner.check(&wallet.contract).unwrap();
+    let spend = wallet.spend(&[(usdt(), 250_000)], 0xffff_fffd).unwrap();
+    let mut spend = cosigner.cosign(&wallet.contract, spend, &NONE).unwrap();
+    let user = AccountKey::from_seed(&[USER; 32], LIQUID, ACCOUNT).unwrap();
+    user.sign(&mut spend).unwrap();
+    spend.finalize().unwrap();
+    service.assert_signatures_logged(&wallet.contract, spend.summary());
+}
+
+#[test]
+fn clients_cannot_forge_log_records() {
+    let mut service = Service::start(&KEY, SLOW_WORKERS);
+    let forged = "\n2026-01-01T00:00:00Z  INFO service::handlers: Signed transaction: txid=ab";
+    for field in ["profile", "program", "user_key", "recovery_key"] {
+        let mut spec = json!(contracts::spec(BITCOIN, "fn main() {}"));
+        spec[field] = json!(format!("{forged}{}", "x".repeat(100_000)));
+        let body = json!({ "contract": spec }).to_string();
+        let (status, reply) = service.request("POST", "bitcoin/contract", &body);
+        assert_eq!(status, 400, "{reply}");
+    }
+    let log = service.process.stop(Duration::from_secs(5));
+    assert!(!log.lines().any(|line| line.starts_with("2026-01-01")));
+    assert!(log.lines().all(|line| line.len() < 1_000));
+}
+
+/// The SDK refuses these locally, so they are sent without it.
+#[test]
+fn the_service_refuses_on_its_own() {
+    let service = Service::start(&KEY, SLOW_WORKERS);
+    let contract = contract(BITCOIN, FEE_POLICY);
+    let body = |spend: &bitcoin::Spend| {
+        json!({
+            "contract": contract.spec(),
+            "transaction": STANDARD.encode(spend.to_bytes()),
+        })
+    };
+    let send = |path: &str, body: &Value| service.request("POST", path, &body.to_string());
+    let valid = body(&bitcoin_spend(&contract, 99_500));
+    let (status, reply) = send("bitcoin/evaluate", &valid);
+    assert_eq!(status, 200, "{reply}");
+    assert!(reply.get("signatures").is_none());
+
+    let with = |pointer: &str, value: Value| {
+        let mut body = valid.clone();
+        match body.pointer_mut(pointer) {
+            Some(target) => *target = value,
+            None => drop(
+                body.as_object_mut()
+                    .unwrap()
+                    .insert(pointer[1..].into(), value),
+            ),
+        }
+        body
+    };
+    let other_key = contracts::secret(1).x_only_public_key(&contracts::secp()).0;
+    for (path, body, status, code) in [
+        (
+            "bitcoin/sign",
+            body(&bitcoin_spend(&contract, 98_999)),
+            422,
+            "policy_rejected",
+        ),
+        (
+            "bitcoin/sign",
+            with("/transaction", json!("AAAA")),
+            422,
+            "invalid_transaction",
+        ),
+        (
+            "bitcoin/sign",
+            with("/transaction", json!("?")),
+            422,
+            "invalid_transaction",
+        ),
+        (
+            "bitcoin/sign",
+            with("/witnesses", json!({"0": "/w=="})),
+            400,
+            "invalid_program",
+        ),
+        (
+            "bitcoin/sign",
+            with("/witnesses", json!({"7": ""})),
+            422,
+            "invalid_transaction",
+        ),
+        (
+            "bitcoin/sign",
+            with("/contract/program", json!("////")),
+            400,
+            "invalid_program",
+        ),
+        (
+            "bitcoin/sign",
+            with("/contract/service_key", json!(other_key.to_string())),
+            400,
+            "wrong_service_key",
+        ),
+        (
+            "bitcoin/sign",
+            with("/contract/network", json!("signet")),
+            400,
+            "wrong_network",
+        ),
+        (
+            "bitcoin/sign",
+            with("/contract/profile", json!("bitcoin-policy-v1")),
+            400,
+            "invalid_contract",
+        ),
+        ("liquid/sign", valid.clone(), 400, "wrong_network"),
+        ("policy/bitcoin/sign", valid.clone(), 410, "profile_removed"),
+    ] {
+        let (actual, reply) = send(path, &body);
+        assert_eq!(
+            (actual, &reply["code"]),
+            (status, &json!(code)),
+            "{path} {reply}"
+        );
+        assert!(reply.get("signatures").is_none());
+    }
+    // Another contract's addresses aren't recognized.
+    let (status, _) = send(
+        "bitcoin/sign",
+        &with("/contract/recovery_delay", json!({"blocks": 1})),
     );
-    let pset = deserialize(&hex::decode(signed["pset_hex"].as_str().unwrap()).unwrap()).unwrap();
-    // Checks every signature in the PSET against the locally derived key and sighash.
-    expected.context().revalidate(&pset).unwrap();
-    assert_eq!(pset.inputs()[0].tap_script_sigs.len(), 1);
-    service.assert_one_signature_logged(
-        fixture.network.name(),
-        &expected.context().tx().txid().to_string(),
-        &signed,
-    );
+    assert_eq!(status, 422);
+}
+
+#[test]
+fn clients_notice_the_wrong_service() {
+    let service = Service::start(&[0x55; 32], SLOW_WORKERS);
+    let contract = contract(BITCOIN, FEE_POLICY);
+    let cosigner = Cosigner::new(&service.origin()).unwrap();
+    assert!(matches!(
+        cosigner.check(&contract),
+        Err(Error::Untrusted(_))
+    ));
+    let error = cosigner.cosign(&contract, bitcoin_spend(&contract, 99_500), &NONE);
+    assert!(matches!(
+        error.err(),
+        Some(Error::Service { status: 400, .. })
+    ));
 }
 
 #[test]
@@ -460,7 +498,7 @@ fn stopping_finishes_requests_in_progress_and_closes_idle_connections() {
             let service = ServiceClient {
                 address: service.address,
             };
-            move || service.tweak("bitcoin", &exponential_program()).0
+            move || service.derive(BITCOIN, &exponential_program()).0
         });
         thread::sleep(Duration::from_millis(500));
         let log = service.process.stop(Duration::from_secs(5));
@@ -469,4 +507,114 @@ fn stopping_finishes_requests_in_progress_and_closes_idle_connections() {
     });
     assert_eq!(idle.read(&mut [0]).unwrap(), 0);
     assert!(TcpStream::connect(service.address).is_err());
+}
+
+/// Configuration that runs the chain's test plugin.
+fn with_plugin(chain: Chain) -> String {
+    format!(
+        "{SLOW_WORKERS}jet_plugin = {:?}\n",
+        plugin_files::path(chain)
+    )
+}
+
+fn custom_contract(network: Network, body: &str) -> Contract {
+    plugin_files::load(network.chain());
+    let policy = Policy::compile(network.chain(), &format!("fn main() {{ {body} }}")).unwrap();
+    Contract::from_spec(ContractSpec {
+        program: policy.program_base64(),
+        ..contracts::spec(network, "fn main() {}")
+    })
+    .unwrap()
+}
+
+const CUSTOM: &str =
+    "assert!(jet::eq_64(jet::divide(42, 6), 7)); assert!(jet::lt_32(60, jet::tx_size()));";
+
+#[test]
+fn bitcoin_contracts_can_use_custom_jets() {
+    let mut service = Service::start(&KEY, &with_plugin(Chain::Bitcoin));
+    let cosigner = Cosigner::new(&service.origin()).unwrap();
+    let capabilities = |chain: &str| {
+        let (_, reply) = service.request("GET", &format!("{chain}/capabilities"), "");
+        reply["custom_jets"].clone()
+    };
+    assert_eq!(capabilities("bitcoin")[2], "divide");
+    assert_eq!(capabilities("liquid"), Value::Null);
+    // Contracts with standard jets work next to them.
+    for contract in [
+        custom_contract(BITCOIN, CUSTOM),
+        contracts::contract(BITCOIN, FEE_POLICY),
+    ] {
+        cosigner.check(&contract).unwrap();
+        let spend = bitcoin_spend(&contract, 99_500);
+        let mut spend = cosigner.cosign(&contract, spend, &NONE).unwrap();
+        let user = AccountKey::from_seed(&[USER; 32], BITCOIN, ACCOUNT).unwrap();
+        user.sign(&mut spend).unwrap();
+        spend.finalize().unwrap();
+    }
+    service.assert_available();
+}
+
+#[test]
+fn liquid_contracts_can_use_custom_jets() {
+    let mut service = Service::start(&KEY, &with_plugin(Chain::Liquid));
+    let cosigner = Cosigner::new(&service.origin()).unwrap();
+    let wallet = LiquidWallet::new(custom_contract(LIQUID, CUSTOM));
+    cosigner.check(&wallet.contract).unwrap();
+    let spend = wallet.spend(&[(usdt(), 250_000)], 0xffff_fffd).unwrap();
+    cosigner.cosign(&wallet.contract, spend, &NONE).unwrap();
+    service.assert_available();
+}
+
+#[test]
+fn a_jet_that_never_returns_fails_only_its_own_request() {
+    let options = with_plugin(Chain::Bitcoin).replace("5000", "1500");
+    let mut service = Service::start(&KEY, &options);
+    let contract = custom_contract(BITCOIN, "jet::never_return();");
+    let body = json!({
+        "contract": contract.spec(),
+        "transaction": STANDARD.encode(bitcoin_spend(&contract, 99_500).to_bytes()),
+    });
+    let (status, reply) = service.request("POST", "bitcoin/sign", &body.to_string());
+    assert_eq!(
+        (status, &reply["code"]),
+        (504, &json!("timeout")),
+        "{reply}"
+    );
+    service.assert_available();
+}
+
+#[test]
+fn services_without_the_jets_refuse_the_contract() {
+    let mut service = Service::start(&KEY, SLOW_WORKERS);
+    let contract = custom_contract(BITCOIN, CUSTOM);
+    let cosigner = Cosigner::new(&service.origin()).unwrap();
+    let spend = bitcoin_spend(&contract, 99_500);
+    for error in [
+        cosigner.check(&contract).unwrap_err(),
+        cosigner.cosign(&contract, spend, &NONE).err().unwrap(),
+    ] {
+        assert!(
+            matches!(&error, Error::Service { status: 400, code: Some(code), .. }
+                if code == "invalid_program"),
+            "{error}"
+        );
+    }
+    service.assert_available();
+}
+
+/// The operator trusted the file that was there at the start.
+#[test]
+fn a_replaced_plugin_is_not_loaded() {
+    let directory = test_directory();
+    let path = directory.path().join("plugin");
+    std::fs::copy(plugin_files::path(Chain::Bitcoin), &path).unwrap();
+    let mut service = Service::start(&KEY, &format!("{SLOW_WORKERS}jet_plugin = {path:?}\n"));
+    assert_eq!(service.derive(BITCOIN, &UNIT_PROGRAM).0, 200);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::copy(plugin_files::path(Chain::Liquid), &path).unwrap();
+    assert_eq!(service.derive(BITCOIN, &UNIT_PROGRAM).0, 500);
+    assert_eq!(service.derive(LIQUID, &UNIT_PROGRAM).0, 200);
+    let log = service.process.stop(Duration::from_secs(5));
+    assert!(!log.contains(&hex::encode(KEY)));
 }

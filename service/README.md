@@ -1,202 +1,120 @@
-# Simplicity Unchained Service
+# Co-signing service
 
-Simplicity Unchained Service evaluates committed policies and co-signs Bitcoin and Liquid transactions. It exposes `bitcoin-policy-v1` and `liquid-policy-v1` through separate API paths.
+Runs the policies of `bitcoin-native` and `liquid-native` contracts and signs the transactions they accept. It keeps no database: everything it needs comes from its key and the request.
 
-## Starting the Service
+## Start
 
-For a new service, provision a configuration with a unique, persistent signing
-key. Reuse the existing private configuration when restarting a funded service.
+Create a configuration with a new key:
 
 ```bash
 umask 077
-cd service
-cp config.example.toml config.toml
-```
-
-Set `service.private_key` in the local `config.toml` to a newly generated
-32-byte secp256k1 private key (64 hex characters). Use a cryptographically secure
-generator, for example `openssl rand -hex 32`, and edit the file locally without
-putting the key in command-line arguments. Keep the file private and backed up;
-do not commit it or put it in a Docker build context. The example's empty key
-cannot start the service.
-
-Then start the service:
-
-```bash
-cargo run --quiet -- start
-```
-
-You can specify a custom configuration file using `--config`:
-
-```bash
-cargo run --quiet -- start --config path/to/your/config.toml
-```
-
-By default, the service looks for `config.toml` in the current directory. Invalid
-configuration exits with a nonzero status.
-
-## Configuration
-
-```toml
+cat > config.toml <<EOF
 [service]
-# Port on which the service will run
 port = 30431
-# Required: provision a unique, persistent 32-byte private key.
-private_key = ""
-# Bitcoin network: bitcoin, testnet, testnet4
+private_key = "$(openssl rand -hex 32)"
 bitcoin_network = "testnet4"
-# Liquid network: liquid or liquidtestnet (default)
 liquid_network = "liquidtestnet"
-# Concurrent worker processes (default: available CPUs, at least 2)
-# worker_slots = 4
-# Time limit for one worker in milliseconds, 1 to 5000 (default: 500)
-# worker_timeout_ms = 500
+EOF
 ```
 
-`bitcoin_network` is required. `liquid_network` is optional and defaults to
-Liquid Testnet. Requests must match the configured network for their profile.
+Back up this file. If you lose the key, existing contracts can only be spent with their recovery keys.
 
-Raise `worker_timeout_ms` if valid requests return 504 on a slow host.
+```bash
+cargo run --release -p service -- start --config config.toml
+```
 
-Don't expose the service directly to the internet. Put it behind a reverse proxy with
-TLS and per-client limits, such as [nginx.example.conf](nginx.example.conf).
+| Setting | Default | Description |
+| --- | --- | --- |
+| `port` | | Listens on all interfaces |
+| `private_key` | | 32 bytes in hex |
+| `bitcoin_network` | | `bitcoin`, `testnet`, `testnet4`, `signet` or `regtest` |
+| `liquid_network` | `liquidtestnet` | `liquid` or `liquidtestnet` |
+| `worker_slots` | number of CPUs, at least 2 | Requests evaluated at the same time |
+| `worker_timeout_ms` | 900 | Time limit per evaluation, up to 5000. Raise it if valid requests fail with `504` |
+| `jet_plugin` | none | Path of a [custom jet](#custom-jets) plugin |
+
+Put the service behind a reverse proxy with TLS and per-client rate limits. [nginx.example.conf](nginx.example.conf) is a starting point. The service sends no CORS headers, so a web app needs a proxy on its own origin.
 
 ### Docker
 
-To run the prebuilt release image without compiling, follow
-[Run your own SU service](../README.md#run-your-own-su-service).
-The instructions below build an image from the local checkout.
-
-The image contains the service binary but no active configuration or signing key.
-Provision a configuration outside the build context using the example above,
-then mount it read-only:
+From the repository root:
 
 ```bash
 docker build -t simplicity-unchained-service .
-docker run --rm -p 30431:30431 \
-  --mount type=bind,src=/absolute/path/to/service-config.toml,dst=/app/config.toml,readonly \
+docker run --rm -p 127.0.0.1:30431:30431 \
+  --mount type=bind,src="$PWD/config.toml",dst=/app/config.toml,readonly \
   simplicity-unchained-service
 ```
 
-Run these commands from the repository root. The host file must exist and be
-readable by the container's service user (UID/GID 1000), without making the key
-world-readable. Adjust the published port if you change `service.port`.
+The container runs as UID 1000, which must be able to read `config.toml`.
 
-## Endpoints
+### Custom jets
 
-### 1. Version Endpoint
+The service can load one [plugin](../core/README.md) with extra jets for Bitcoin or Liquid policies:
 
-`GET /simplicity-unchained/version` returns the service package version:
+```toml
+jet_plugin = "/app/plugins/libexample.so"
+```
+
+Build the plugin for the platform the service runs on. The Docker image is based on Debian 12.
+
+> ⚠️ A plugin is native code that takes part in deciding what gets signed, and it can read every file the service can read, including `config.toml`. Only use one that you built or reviewed.
+
+The service loads the plugin at startup and logs its jets and file hash. If you replace the file, restart the service; until then, requests for that chain fail. Keep old jets available while contracts that use them hold coins. See [Changing a plugin](../core/README.md#changing-a-plugin).
+
+## API
+
+Paths start with `/simplicity-unchained`. `{chain}` is `bitcoin` or `liquid`. The [SDK](../client/README.md) makes these requests and checks the replies.
+
+| Request | Result |
+| --- | --- |
+| `GET /version` | Version of the service |
+| `GET /{chain}/capabilities` | Profile, network, `service_key` and `custom_jets` |
+| `POST /{chain}/contract` | The contract's `cmr` and `descriptor` |
+| `POST /{chain}/evaluate` | Checks a transaction and runs the policy |
+| `POST /{chain}/sign` | Does the same, then signs every contract input |
+
+`evaluate` and `sign` take:
 
 ```json
 {
-  "version": "0.1.0"
+  "contract": {
+    "profile": "bitcoin-native",
+    "network": "testnet4",
+    "program": "<base64>",
+    "service_key": "<x-only key>",
+    "user_key": "[fingerprint/87h/1h/0h]tpub…",
+    "recovery_key": "[fingerprint/87h/1h/0h]tpub…",
+    "recovery_delay": { "blocks": 4320 }
+  },
+  "transaction": "<PSBT or PSET in base64>",
+  "witnesses": { "0": "<base64>" }
 }
 ```
 
-### 2. Policy Endpoints
+`contract` takes the same object with only the `contract` field. `recovery_delay` can also be `{"intervals": n}`, in units of 512 seconds. `witnesses` is optional and maps input indexes to witnesses.
 
-Bitcoin operations use `/simplicity-unchained/policy/bitcoin`; Liquid operations
-use `/simplicity-unchained/policy/liquid`.
+The reply has a `summary` of the transaction and the execution `costs` by input. `sign` adds `signatures`, each with `input`, `public_key` and `signature`. The client finalizes and broadcasts the transaction.
 
-| Method | Path suffix | Operation |
-|---|---|---|
-| GET | `/capabilities` | Return the profile fingerprint, manifest, network, genesis hash, base public key and limits. |
-| POST | `/tweak` | Derive the policy-bound cooperative key before funding. |
-| POST | `/prepare` | Verify transaction evidence and return the context without requiring approval witnesses. |
-| POST | `/evaluate` | Evaluate the witnessed policy without signing. |
-| POST | `/sign` | Prepare and evaluate again, then co-sign the selected input. |
+Errors have a readable `error` and a stable `code`:
 
-The [CLI](../cli/README.md) checks the service manifest, network and known base
-key, reconstructs the context locally and verifies returned signatures.
+| Status | Codes |
+| --- | --- |
+| 400 | `invalid_contract`, `invalid_program`, `wrong_network`, `wrong_service_key` |
+| 410 | `profile_removed` |
+| 422 | `policy_rejected`, `invalid_transaction`, `execution_limit`, `resource_limit` |
+| 500 | `internal_error` |
+| 503 | `busy` |
+| 504 | `timeout` |
 
-**Program binding**
+Malformed JSON gets a plain-text error.
 
-All POST operations require these fields. This example is for Bitcoin:
+## Operation
 
-```json
-{
-  "profile_hash": "<compiled manifest fingerprint>",
-  "network": "testnet4",
-  "program": "<standard-base64 bitcoin-policy-v1 program>",
-  "redeem_script_hex": ""
-}
-```
+Each request runs in its own worker process with limited time and memory, so a program that crashes or never ends affects only its own request. Workers don't receive the key, but they run as the same system user.
 
-For Liquid, use its fingerprint, compiled program and configured network.
-`redeem_script_hex` is required; `""` commits zero script-data bytes.
+Every signature is logged with its transaction ID, input and program.
 
-`/tweak` returns `profile`, `profile_hash`, `network`, `genesis_hash`, `cmr`,
-`signing_commitment`, `public_key_hex` and `base_public_key_hex`.
-`public_key_hex` is the 32-byte x-only cooperative leaf key, not the Taproot
-internal key. The commitment binds the profile, genesis hash, CMR and script
-data; see the [kernel specification](../policy/README.md).
+If a user key is stolen, the thief can spend within the policy's limits until you stop the service. They can also keep restarting the recovery delay by paying coins back to the contract. The service can't block a single contract.
 
-**Transaction requests**
-
-`prepare`, `evaluate` and `sign` add these fields to the binding:
-
-```json
-{
-  "psbt_hex": "<hex serialized PSBT>",
-  "input_index": 0,
-  "user_pubkey": "<compressed or x-only public key hex>",
-  "user_leaf_hash_hex": "<32-byte raw recovery leaf hash>",
-  "witness": "<standard-base64 witness>"
-}
-```
-
-Liquid uses `pset_hex` instead of `psbt_hex`. `/prepare` does not require
-`witness`; `/evaluate` and `/sign` require it, with `""` for a witness-free
-program. Unknown fields are rejected.
-
-Every input requires a full `non_witness_utxo` parent and matching
-`witness_utxo`. The service verifies parent txids and referenced outputs; it
-does not fetch parents. The Bitcoin CLI can populate missing evidence using an
-explicit Esplora resolver before sending the request.
-
-Both profiles accept version 2, one to eight same-contract P2TR inputs and one
-to eight outputs, with SIGHASH_DEFAULT script-path signing. Duplicates,
-conflicting evidence, invalid accounting and finalized input witnesses are
-rejected. Liquid also verifies asset/value disclosures, range and surjection
-proofs, and commitment balance. See the [Liquid profile](../policy/LIQUID.md) for
-required PSET fields and per-asset rules.
-
-**Responses**
-
-- `/prepare`: `{"context": ...}`.
-- `/evaluate`: `{"accepted":true,"context":...,"execution_cost_milliweight":...}`.
-- `/sign`: `psbt_hex` (or `pset_hex`), `signature_hex`, `public_key_hex`,
-  `input_index`, `context` and `execution_cost_milliweight`.
-
-The context includes verified prevouts, output scripts, accounting, the signing
-digest and approval hashes. J53 `policy_approval_hash` binds the selected input;
-J54 `policy_transaction_approval_hash` can approve all same-contract inputs of
-one transaction. Approvers review the context locally and sign decoded 32-byte
-digests directly with BIP-340, without another SHA256.
-
-The service does not finalize or broadcast. Add the user's signature with
-`policy user-sign` or `liquid-policy user-sign`, repeat for every input, then
-finalize locally.
-
-### Limits and Errors
-
-Requests are limited to 2 MiB and 10,000,000 milliweight per evaluation. Each policy
-request runs in its own worker process, with up to 256 MiB of memory on Linux.
-Programs that exceed the memory limit return 422, busy requests 503 and timeouts 504.
-
-Every signature is logged with its transaction ID.
-
-Invalid fields, context, proofs or policy execution return non-success HTTP
-responses. Operation errors contain `error` and `code`; request-decoding
-errors can return framework-generated responses.
-
-Parent verification establishes content, not confirmation, chain membership,
-unspentness or maturity. Bitcoin context reports
-`provenance: "parent-txid-verified"`; Liquid provenance also lists the verified
-disclosure and transaction proofs. Both report `chain_status_verified: false`.
-Check live chain status separately.
-
-## Licence
-
-See the [LICENCE](../LICENCE) file for details.
+The service can read the amounts of the Liquid contracts it signs for.

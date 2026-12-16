@@ -40,13 +40,18 @@ for attempt in $(seq 30); do
     sleep 1
 done
 
-# tweak PROFILE PROGRAM_BASE64 prints the HTTP status.
-tweak() {
-    curl --silent --show-error "$url/policy/$1/capabilities" |
-        jq --arg program "$2" \
-            '{profile_hash, network, program: $program, redeem_script_hex: ""}' |
+# Public test keys: BIP-32 accounts of two throwaway seeds.
+user_key=tpubDCh9xSXNpSVLTk4ntUBARtRKetfwjmNCK9gmHCAowRPssBAndLori3VT1Wio9VLCafQjJbRVzaoGXnesYXTjQ8WvTg2JEjPivt3urEkWB7c
+recovery_key=tpubDCshEXwMFM3FLuFcqnMmERSrW1EQtfBkN6PmiSWpECbHp9xYenvkT6tq9K1LyVtfC5YSPNqHtdzNYgwg92cHG7sNQnetJafAJYQ5fgkcLwJ
+
+# derive CHAIN PROGRAM_BASE64 prints the HTTP status.
+derive() {
+    curl --silent --show-error "$url/$1/capabilities" |
+        jq --arg program "$2" --arg user "$user_key" --arg recovery "$recovery_key" \
+            '{contract: {profile, network, program: $program, service_key,
+              user_key: $user, recovery_key: $recovery, recovery_delay: {blocks: 144}}}' |
         curl --silent --show-error --output "$directory/reply" --write-out '%{http_code}' \
-            --header 'content-type: application/json' --data-binary @- "$url/policy/$1/tweak"
+            --header 'content-type: application/json' --data-binary @- "$url/$1/contract"
 }
 
 expect() {
@@ -62,10 +67,10 @@ expect() {
 unit=JA==
 # A few dozen bytes whose type inference never finishes.
 endless=4+SIECBAgQIECBAgQIECBAgQIECBAgQIECBAgQIECBAgQIECBAgQIECBAgQIECBAgQIECBAgQBx6
-for profile in bitcoin liquid; do
-    expect "$profile policy" "$(tweak "$profile" "$unit")" 200
-    expect "$profile endless program" "$(tweak "$profile" "$endless")" "504 422"
-    expect "$profile policy after it" "$(tweak "$profile" "$unit")" 200
+for chain in bitcoin liquid; do
+    expect "$chain contract" "$(derive "$chain" "$unit")" 200
+    expect "$chain endless program" "$(derive "$chain" "$endless")" "504 422"
+    expect "$chain contract after it" "$(derive "$chain" "$unit")" 200
 done
 
 # Docker kills a container that ignores the stop signal, which gives exit code 137.

@@ -19,6 +19,7 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 
 # Copy all workspace members (required by Cargo workspace)
 COPY cli ./cli
+COPY client ./client
 COPY core ./core
 COPY policy ./policy
 COPY service/Cargo.toml ./service/Cargo.toml

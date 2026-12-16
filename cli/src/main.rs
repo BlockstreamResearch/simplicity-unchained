@@ -1,47 +1,23 @@
+//! Command-line client of Simplicity Unchained, a thin layer over the SDK. Every command
+//! works on Bitcoin and Liquid and prints JSON.
+
 mod commands;
 
-use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::Parser;
 
-#[derive(Parser)]
-#[command(name = "simplicity-unchained")]
-#[command(about = "Profile-bound policy signing utilities for Simplicity Unchained")]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Subcommand)]
-enum Commands {
-    /// Confidential multi-asset liquid-policy-v1 utilities (not legacy tx)
-    LiquidPolicy {
-        #[command(subcommand)]
-        command: Box<commands::liquid_policy::Command>,
-    },
-    /// Bitcoin policy-profile funding, evaluation and signing
-    Policy {
-        #[command(subcommand)]
-        command: Box<commands::policy::PolicyCommand>,
-    },
-    /// Keypair operations
-    Keypair {
-        #[command(subcommand)]
-        command: KeypairCommands,
-    },
-}
-
-#[derive(Subcommand)]
-enum KeypairCommands {
-    /// Generate a new keypair
-    Generate,
-}
-
-fn main() -> Result<()> {
-    match Cli::parse().command {
-        Commands::LiquidPolicy { command } => commands::liquid_policy::execute(*command),
-        Commands::Policy { command } => commands::policy::execute(*command),
-        Commands::Keypair {
-            command: KeypairCommands::Generate,
-        } => commands::keypair::generate::execute(),
+fn main() -> std::process::ExitCode {
+    match commands::run(commands::Cli::parse()) {
+        Ok(output) => {
+            match output.as_str() {
+                // A program, meant for a file.
+                Some(text) => print!("{text}"),
+                None => println!("{output:#}"),
+            }
+            std::process::ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Error: {error:#}");
+            std::process::ExitCode::FAILURE
+        }
     }
 }

@@ -8,7 +8,8 @@ use std::{
 };
 
 use common::{ServiceProcess, configuration, test_directory, write_configuration};
-use simplicity_unchained_core::utils::generate_keypair;
+
+const KEY: [u8; 32] = [0xcd; 32];
 
 #[test]
 fn missing_configuration_exits_unsuccessfully() {
@@ -62,8 +63,7 @@ fn malformed_configuration_does_not_log_private_key_contents() {
 #[test]
 fn invalid_bitcoin_network_exits_unsuccessfully() {
     let directory = test_directory();
-    let (secret_key, _) = generate_keypair();
-    let config = configuration(&hex::encode(secret_key.secret_bytes()), 0);
+    let config = configuration(&hex::encode(KEY), 0);
     let file = write_configuration(
         directory.path(),
         &config.replace("testnet4", "invalid-network"),
@@ -88,13 +88,9 @@ fn legacy_elements_field_cannot_replace_explicit_bitcoin_network() {
 fn occupied_port_exits_unsuccessfully() {
     let directory = test_directory();
     let listener = TcpListener::bind("0.0.0.0:0").unwrap();
-    let (secret_key, _) = generate_keypair();
     let file = write_configuration(
         directory.path(),
-        &configuration(
-            &hex::encode(secret_key.secret_bytes()),
-            listener.local_addr().unwrap().port(),
-        ),
+        &configuration(&hex::encode(KEY), listener.local_addr().unwrap().port()),
     );
     ServiceProcess::spawn(directory.path(), Some(file.path())).assert_failure("Failed to bind");
 }
@@ -102,12 +98,11 @@ fn occupied_port_exits_unsuccessfully() {
 #[test]
 fn explicit_read_only_configuration_starts_and_serves_requests() {
     let directory = test_directory();
-    let (secret_key, _) = generate_keypair();
     let file = write_configuration(
         directory.path(),
         &format!(
             "{}elements_network = \"liquidtestnet\"\n",
-            configuration(&hex::encode(secret_key.secret_bytes()), 0),
+            configuration(&hex::encode(KEY), 0),
         ),
     );
     let mut permissions = fs::metadata(file.path()).unwrap().permissions();
@@ -155,4 +150,27 @@ fn out_of_range_worker_limits_exit_unsuccessfully() {
         let file = write_configuration(directory.path(), &contents);
         ServiceProcess::spawn(directory.path(), Some(file.path())).assert_failure(expected);
     }
+}
+
+#[test]
+fn unusable_jet_plugins_exit_unsuccessfully() {
+    let directory = test_directory();
+    let text = directory.path().join("text.so");
+    std::fs::write(&text, "not a library").unwrap();
+    for path in [text.as_path(), std::path::Path::new("missing.so")] {
+        let option = format!("jet_plugin = {path:?}");
+        let contents = configuration(&hex::encode([0xcd; 32]), 1) + &option;
+        let file = write_configuration(directory.path(), &contents);
+        ServiceProcess::spawn(directory.path(), Some(file.path()))
+            .assert_failure(&format!("Failed to load jet plugin {}", path.display()));
+    }
+}
+
+/// Deployed configurations must keep working.
+#[test]
+fn bitcoin_network_names_ignore_case() {
+    let directory = test_directory();
+    let contents = configuration(&hex::encode(KEY), 0).replace("testnet4", "Testnet4");
+    let file = write_configuration(directory.path(), &contents);
+    ServiceProcess::spawn(directory.path(), Some(file.path())).wait_until_listening();
 }

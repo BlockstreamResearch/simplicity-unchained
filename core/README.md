@@ -1,84 +1,71 @@
-# Simplicity Unchained Core
+# Custom jets
 
-Contains the fundamental logic for executing Simplicity policies with Bitcoin and Elements environments.
+A plugin is a native library that adds jets to Simplicity policies. The service's operator chooses one plugin, and clients load the same one to compile and check policies that use it.
 
-## Capabilities
+> ⚠️ A plugin runs with all the rights of the process that loads it. Only load one that you built or reviewed.
 
-- Execute `bitcoin-policy-v1` policies against verified PSBT context.
-- Execute [`liquid-policy-v1`](../policy/LIQUID.md) policies using the portable VM and proof-verified PSET context.
-- Provide cryptographic, Taproot and transaction-environment utilities.
-- Load [custom jet plugins](src/plugin/README.md) for native callers. The policy profiles use fixed registries.
+To use a plugin, see the instructions for the [service](../service/README.md#custom-jets), the [SDK](../client/README.md#custom-jets) and the [command line](../cli/README.md#custom-jets).
 
-## How It Works
+## Writing a plugin
 
-### The Unchained Model
+Create a library crate:
 
-The service commits to a Simplicity policy through its Taproot key tweak, without requiring Simplicity as an on-chain consensus rule.
+```toml
+[lib]
+crate-type = ["cdylib"]
 
-1. The user writes and compiles a policy for the intended profile, choosing its keys and script data before funding.
-2. The service computes the program's **CMR** (Commitment Merkle Root).
-3. The service derives a cooperative key that commits to the profile fingerprint, network genesis hash, CMR and exact script-data bytes.
-4. The user constructs a P2TR address from that key, their own key and a recovery leaf hash.
-
-Keep the base signing key and published profile available for funded outputs. Enforcement is off-chain: someone holding the signing key can bypass policy evaluation.
-
-### Taproot Tree Structure
-
-```plaintext
-P2TR output
-├── Internal key: standard NUMS (unspendable)
-└── Script tree
-    ├── Leaf 0 — Co-signing leaf (2-of-2 multisig)
-    │     <policy_service_xonly> OP_CHECKSIG
-    │     <user_xonly> OP_CHECKSIGADD OP_2 OP_EQUAL
-    └── Leaf 1 — User recovery leaf (hidden from the service)
+[dependencies]
+jet_plugin_abi = { git = "https://github.com/BlockstreamResearch/simplicity-unchained" }
 ```
 
-**Leaf 0 — Co-signing leaf**: Both the service and user must sign. The service key commits to the policy; the service checks that each input spends the reconstructed output before signing.
+```rust,ignore
+use jet_plugin_abi::{CFrameItem, JetEnv, read_bits, write_bits};
 
-**Leaf 1 — User recovery leaf**: The user chooses a recovery script, such as a CSV timelock and user key, and keeps the full script privately. The service needs only its hash. A valid recovery spend does not require service cooperation or policy evaluation.
+/// `fn divide(a: u64, b: u64) -> u64`: fails if `b` is zero.
+unsafe extern "C" fn divide(dst: *mut CFrameItem, mut src: CFrameItem, _: *const JetEnv) -> bool {
+    let [a, b] = [0; 2].map(|_: u64| unsafe { read_bits(&mut src, 64) });
+    let Some(quotient) = a.checked_div(b) else {
+        return false; // the policy rejects the transaction
+    };
+    unsafe { write_bits(&mut *dst, quotient, 64) };
+    true
+}
 
-### Co-signing Flow
-
-1. The user prepares a PSBT/PSET with full parent transactions, the committed program and script data, their public key and the recovery hash.
-2. The service verifies parent txids, referenced outputs and `witness_utxo` data, then reconstructs every input's policy-bound output. Liquid also requires verified asset/value disclosures and transaction proofs.
-3. The user reviews the transaction context and obtains any approvals required by the policy.
-4. The service evaluates the witnessed program and, if it passes, returns a cooperative script-path signature for the selected input.
-5. The user verifies the service signature, adds their own signature and finalizes after both signatures are present for every input.
-
-Parent verification proves transaction content, not confirmation or unspentness. Both profiles report `chain_status_verified: false`; check live chain status separately.
-
-### Bitcoin Per-Spend Approvals
-
-The 55 Bitcoin policy jets expose transaction amounts, output scripts, debit including fees, declared locktime conditions and approval hashes:
-
-- J53 `policy_approval_hash` binds the transaction context, selected input and its cooperative sighash.
-- J54 `policy_transaction_approval_hash` permits one approval across all same-contract inputs of the same transaction.
-
-Use [`policy approval-hash`](../cli/README.md#prepare-approve-and-co-sign) to reconstruct the context locally from full parents and a known base service key. Sign the decoded 32-byte digest directly with BIP-340 and compile the signatures into the policy witness. Changing the approved transaction or context requires fresh approvals.
-
-A policy must verify a transaction-dependent condition to authorize individual spends. Static hashlocks and fixed-message signatures are replayable; debit and fee caps apply per transaction, not per day. See the [policy templates](../examples/policy/README.md) and [approval preimages](../policy/README.md#commitments-and-approval-preimages).
-
-### Script Commitment
-
-For Bitcoin, the cooperative key is derived as follows:
-
-```text
-commitment = TaggedHash("SimplicityUnchained/PolicySigningCommitment/v1",
-    profile_hash || genesis_hash || CMR || SHA256(exact_script_data))
-service_key = BIP341 TapTweak(base_service_key, root = commitment)
+jet_plugin_abi::register_jets! {
+    base: Bitcoin, // or Elements for Liquid
+    jets: {
+        divide: "*ll" -> "l" {
+            cost_milliweight: 200,
+            code: 0b1111_1111_10,
+            code_len: 10,
+            cmr: [/* 32 random bytes */],
+        },
+    },
+}
 ```
 
-The [portable kernel](../policy/README.md) defines the registry, fingerprint, context verification and approval preimages. The [Liquid profile](../policy/LIQUID.md) defines its asset semantics and genesis-bound signing rules.
+SimplicityHL programs call it as `jet::divide(a, b)`. A plugin can have up to 32 jets.
 
-## Execution API
+| Field | Description |
+| --- | --- |
+| Name | Lowercase letters, digits and `_`, not starting with a digit |
+| Types | Prefix notation: `1` unit, `2` bool, `c` u8, `s` u16, `i` u32, `l` u64, `h` u256, `*AB` pair, `+AB` choice. A pair as the input becomes two arguments, and `+1A` becomes `Option<A>` |
+| `cost_milliweight` | Counts toward the limit of 10,000,000 per evaluation |
+| `code`, `code_len` | The jet's bit encoding. No jet's code may be the start of another's, including the standard jets |
+| `cmr` | Identifies the jet. Contracts commit to it |
 
-For Bitcoin, use `policy::policy_cmr` to decode a program without its witness, then `policy::prepare_policy` or `PreparedPolicy::new` to validate the transaction and obtain an immutable `context()` and serializable `summary()`.
+A jet must read and write exactly as many bits as its types have. Nothing checks this, and a mistake corrupts memory. It must also be deterministic, because the client and the service compare their results.
 
-The profile accepts version 2, one to eight same-contract inputs and one to eight outputs, with SIGHASH_DEFAULT script-path signing. It rejects duplicate inputs, missing or conflicting parents, overspending and finalized witnesses.
+`JetEnv` gives a jet the script being spent, the serialized transaction and the input's index, [as the policy sees them](../policy/README.md#evaluation). The transaction doesn't include the amounts being spent. Pass those as arguments, for example from `jet::input_value`.
 
-`evaluate_default(witness)` uses a 10,000,000-milliweight cap. `evaluate(witness, Cost)` and `evaluate_milliweight(witness, u32)` can lower it. Cost is checked before BitMachine allocation and is a static bound, not elapsed time. Errors distinguish decoding, invalid context, policy rejection, execution limits and VM failure. Signing prepares and evaluates again rather than trusting a previous evaluation.
+[plugin_tests/native_jets](../plugin_tests/native_jets/jets.rs) has complete plugins for both chains.
 
-## Licence
+## Changing a plugin
 
-See the [LICENCE](../LICENCE) file for details.
+Contracts depend on the jets they use, not on the plugin as a whole.
+
+- You can add jets at any time.
+- Don't remove a jet or change its `code` while contracts that use it hold coins. The service couldn't read their policies any more, which leaves only recovery.
+- Never change a jet's types, cost or behavior. Add a new jet with another name, `code` and `cmr`. Nothing else protects existing contracts from such a change.
+
+Recovery doesn't need the plugin.

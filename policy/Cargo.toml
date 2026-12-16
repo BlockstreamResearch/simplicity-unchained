@@ -1,19 +1,31 @@
 [package]
 name = "simplicity-unchained-policy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.92.0"
-description = "Portable, experimental Bitcoin policy context and off-chain extension registry"
-license = "MIT"
+rust-version = "1.92"
+description = "Contracts, policy evaluation and transaction checks of the bitcoin-native and liquid-native profiles"
+license = "CC0-1.0"
+repository = "https://github.com/BlockstreamResearch/simplicity-unchained"
+readme = "README.md"
 
 [lib]
 name = "simplicity_unchained_policy"
 path = "src/lib.rs"
 
+[features]
+# Load custom jets from native plugins. Not available for WebAssembly.
+plugins = ["dep:simplicity-unchained-core"]
+
 [dependencies]
+simplicity-unchained-core = { path = "../core", version = "0.2.0", optional = true }
 simplicity-lang = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }
-elements = { version = "0.27.0", features = ["serde"] }
+
+[dev-dependencies]
+bitcoinconsensus = "0.106"
+elements-miniscript = "0.5"
+miniscript = "12.3"
+simplicityhl = { workspace = true }

@@ -15,9 +15,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::handlers::SignerState;
 
 pub(crate) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-/// About seven times what the heaviest admissible request needs: eight confidential
-/// Liquid inputs and outputs, with a policy near the execution cost limit.
-pub(crate) const DEFAULT_WORKER_TIMEOUT: Duration = Duration::from_millis(500);
+/// About three times what the heaviest admissible request needs: 32 confidential Liquid
+/// inputs and outputs, with a policy at the execution cost limit. It stays below
+/// `QUEUE_TIMEOUT`, so that a queued request outlasts a job that runs until the deadline.
+pub(crate) const DEFAULT_WORKER_TIMEOUT: Duration = Duration::from_millis(900);
 /// Keeps the request deadline within the server's connection timeout.
 pub(crate) const MAX_WORKER_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time allowed for receiving the request body.
@@ -29,6 +30,7 @@ const QUEUED_JOBS_PER_SLOT: usize = 4;
 /// The CPU slots shared by all requests, and the queue in front of them.
 #[derive(Clone, Debug)]
 pub(crate) struct WorkPool {
+    #[cfg(test)]
     size: usize,
     slots: Arc<Semaphore>,
     /// One permit for each running or queued job.
@@ -39,6 +41,7 @@ pub(crate) struct WorkPool {
 impl WorkPool {
     pub(crate) fn new(size: usize, worker_timeout: Duration) -> Self {
         Self {
+            #[cfg(test)]
             size,
             slots: Arc::new(Semaphore::new(size)),
             admission: Arc::new(Semaphore::new(size * (1 + QUEUED_JOBS_PER_SLOT))),
@@ -49,10 +52,6 @@ impl WorkPool {
     /// One slot per available CPU, but at least two so that one slow job blocks nobody.
     pub(crate) fn default_size() -> usize {
         std::thread::available_parallelism().map_or(2, |cpus| cpus.get().max(2))
-    }
-
-    pub(crate) fn size(&self) -> usize {
-        self.size
     }
 
     /// Covers receiving the body, queueing, the worker and, for `sign`, signing.
@@ -310,7 +309,11 @@ mod tests {
             }
             assert_eq!(pool.slots.available_permits(), 0);
             release.send(()).unwrap();
-            drop(pool.acquire().await.unwrap());
+            // A finished job returns its slot first and its queue place right after.
+            let places = (1 + QUEUED_JOBS_PER_SLOT) as u32;
+            let all = pool.admission.acquire_many(places);
+            let all = tokio::time::timeout(Duration::from_secs(1), all).await;
+            drop(all.unwrap().unwrap());
             pool.assert_idle();
         }
     }

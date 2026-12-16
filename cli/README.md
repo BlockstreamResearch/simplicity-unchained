@@ -1,225 +1,123 @@
-# Simplicity Unchained CLI
+# Command-line client
 
-Command-line interface for communicating with the Simplicity Unchained service and preparing, signing and finalizing policy transactions.
+Creates contracts and spends from them, on Bitcoin and Liquid. Commands print JSON, and `--help` describes each one.
 
-## Commands
+## Walkthrough
 
-Run from the repository root with `cargo run --quiet -p cli -- <command>`, or use the built `simplicity-unchained` binary. Use `--help` with any command or subcommand for its arguments.
-
-```plaintext
-Usage: simplicity-unchained <COMMAND>
-
-Commands:
-  liquid-policy  Confidential multi-asset Liquid policy utilities
-  policy         Bitcoin policy funding, evaluation and signing
-  keypair        Keypair operations
-  help           Print this message or the help of the given subcommand(s)
-```
-
-### keypair
-
-- `keypair generate` — Generate a new secp256k1 keypair.
-
-## Bitcoin policy workflow
-
-Compile programs for `bitcoin-policy-v1`. See the [policy examples](../examples/policy/README.md) for recipient allowlists, debit and fee caps, threshold approvals and source/locktime restrictions.
-
-| `policy` operation | Behavior |
-|---|---|
-| `capabilities` | Check the service's registry, fingerprint, network and genesis hash. |
-| `tweak` | Derive and verify the service's policy-bound cooperative key before funding. |
-| `build-csv-leaf` | Build a Bitcoin recovery script from `--user-pubkey` and `--timelock` (1–65535 blocks). Retain this script privately. |
-| `address` | Derive the funding address locally from the program, network, base service key, user key and recovery hash. |
-| `prepare` | Compare the service's context with locally verified full parent evidence, without approval signatures. |
-| `evaluate` | Locally evaluate the witnessed policy and compare the service context and bounded cost; no transaction signature. |
-| `approval-hash` | Locally compute J53/J54 from verified parents; no signing-service contact. |
-| `sign` | Evaluate the policy, request the service signature and verify the returned signature and PSBT. |
-| `user-sign` | Verify the context and service signature, then add the user's signature locally using `--secret-key-file`. |
-| `finalize` | Verify the policy binding, parent evidence and both signatures for **every** input before producing transaction hex. No broadcast. |
-
-`--profile` defaults to `bitcoin-policy-v1`; `--profile-hash` can pin the compiled fingerprint. `--network` defaults to **`testnet4`** and must match the service. Accepted networks are `bitcoin`, `testnet` and `testnet4`.
-
-`--service` defaults to `http://127.0.0.1:30431`. Supply an HTTP(S) origin without an endpoint path, credentials, query or fragment. Use TLS for remote deployments. Remote Bitcoin calls use `/simplicity-unchained/policy/bitcoin`.
-
-### Before funding
-
-Choose the reviewed program, exact script data, independently known base signing
-key and user/recovery keys first. `tweak` returns `public_key_hex` as an **x-only**
-cooperative leaf key, not the Taproot internal key.
+This uses Bitcoin Testnet4. You need a running [service](../service/README.md#start) and [`jq`](https://jqlang.org/).
 
 ```bash
-SERVICE_ORIGIN=http://127.0.0.1:30431
-cargo run --quiet -p cli -- policy capabilities \
-  --network testnet4 --service "$SERVICE_ORIGIN"
-cargo run --quiet -p cli -- policy build-csv-leaf \
-  --user-pubkey "$USER_PUBLIC_KEY_HEX" --timelock 144
-# Retain its script and use its raw leaf_hash as RECOVERY_LEAF_HASH_HEX.
-POLICY_ARGS=(
-  --network testnet4
-  --program "$POLICY_PROGRAM_BASE64"
-  --redeem-script-hex "$REDEEM_SCRIPT_HEX"
-)
-cargo run --quiet -p cli -- policy tweak "${POLICY_ARGS[@]}" \
-  --base-public-key "$BASE_SERVICE_PUBLIC_KEY_HEX" --service "$SERVICE_ORIGIN"
-cargo run --quiet -p cli -- policy address "${POLICY_ARGS[@]}" \
-  --base-public-key "$BASE_SERVICE_PUBLIC_KEY_HEX" \
-  --user-pubkey "$USER_PUBLIC_KEY_HEX" \
-  --user-leaf-hash-hex "$RECOVERY_LEAF_HASH_HEX"
+cargo build --locked --release -p cli
+alias unchained="$PWD/target/release/simplicity-unchained"
+SERVICE=http://127.0.0.1:30431
+ESPLORA=https://mempool.space/testnet4/api
 ```
 
-`--program` takes standard base64. `--redeem-script-hex` commits exact bytes
-(empty by default); changing them changes the address. `address` works offline
-with the known base key and compiled profile. Check service capabilities and a
-key-pinned `tweak` before funding.
+### Create the contract
 
-### Prepare, approve and co-sign
-
-Construct an unsigned version-2 PSBT using your Bitcoin wallet or PSBT tooling.
-All inputs must spend the same policy-bound P2TR output, with one to eight inputs
-and outputs. Provide full `non_witness_utxo` parents for **every** input.
-
-Parent verification is offline unless a resolver is configured, and fails if
-evidence is missing. Use `--offline` to forbid fetching, or set
-`--esplora-url https://mempool.space/testnet4/api` (or your own network-matching
-Esplora API). Missing parents are fetched from `/tx/<txid>/raw`, deduplicated and
-checked against the outpoints. Missing `witness_utxo` is populated from the
-verified parent; conflicting values/scripts fail. Context is validated **before
-contacting the signing service**. There are no automatic signing retries.
+Create two secret seeds, and a policy that lets at most 50,000 sats leave per transaction:
 
 ```bash
-TX_ARGS=(
-  "${POLICY_ARGS[@]}"
-  --psbt "$PSBT_HEX" --input-index 0
-  --user-pubkey "$USER_PUBLIC_KEY_HEX"
-  --user-leaf-hash-hex "$RECOVERY_LEAF_HASH_HEX"
-  --base-public-key "$BASE_SERVICE_PUBLIC_KEY_HEX"
-  --offline
-)
-cargo run --quiet -p cli -- policy approval-hash "${TX_ARGS[@]}"
-cargo run --quiet -p cli -- policy prepare "${TX_ARGS[@]}" --service "$SERVICE_ORIGIN"
-# Review the context, sign the decoded J54 or J53 bytes, and encode the witness.
-cargo run --quiet -p cli -- policy evaluate "${TX_ARGS[@]}" \
-  --witness "$APPROVAL_WITNESS_BASE64" --service "$SERVICE_ORIGIN"
-cargo run --quiet -p cli -- policy sign "${TX_ARGS[@]}" \
-  --witness "$APPROVAL_WITNESS_BASE64" --service "$SERVICE_ORIGIN"
+unchained key-new user.seed
+unchained key-new recovery.seed
+unchained rules --network testnet4 --limit 50000 > policy.simf
 ```
 
-`prepare` needs no witness. `evaluate`/`sign` require standard-base64 `--witness`;
-use `--witness ''` only for a witness-free program. The returned `context` includes
-amounts, fees, debit, output scripts, keys and verification provenance for review:
+`rules` can also add a waiting time, allowed addresses, a fee limit and approvals. `policy.simf` is SimplicityHL, so you can edit it or write your own.
 
-- `policy_approval_hash` (J53) binds the selected input and actual signing digest.
-- `policy_transaction_approval_hash` (J54) can deliberately authorize all
-  same-contract inputs in this transaction.
-- Sign the **decoded 32-byte digest** directly with BIP-340, not ASCII hex or
-  another SHA256. Any approved transaction/context change requires fresh approvals.
-- Static hashlocks and fixed-message signatures are replayable; caps apply per transaction.
-
-Repeat `sign` and `user-sign` for every input, using the latest `psbt_hex` each
-time. `user-sign` takes all the same transaction arguments and a file containing
-only the user's 64-character private-key hex (surrounding whitespace is allowed).
-Keep this file private, never commit it, and never send it to the service.
-The CLI checks the secret against the committed user key.
+Create the contract file. The recovery key can spend alone after 144 blocks:
 
 ```bash
-# Rebuild TX_ARGS with the service-returned PSBT_HEX before each invocation.
-cargo run --quiet -p cli -- policy user-sign "${TX_ARGS[@]}" \
-  --secret-key-file "$USER_SECRET_KEY_FILE"
-# Rebuild TX_ARGS with user-sign's psbt_hex; repeat for all remaining inputs.
-cargo run --quiet -p cli -- policy finalize "${TX_ARGS[@]}"
+unchained contract-new --network testnet4 --source policy.simf \
+  --service-key "$(curl -fsS "$SERVICE/simplicity-unchained/bitcoin/capabilities" | jq -r .service_key)" \
+  --user-key "$(unchained key-show user.seed --network testnet4 | jq -r .key)" \
+  --recovery-key "$(unchained key-show recovery.seed --network testnet4 | jq -r .key)" \
+  --recovery-blocks 144 --out contract.json
+unchained check --contract contract.json --service "$SERVICE"
 ```
 
-Finalization verifies the committed canonical leaf/control block and both
-SIGHASH_DEFAULT signatures; missing signatures or tampered metadata fail.
-Broadcast the resulting `transaction_hex` using your wallet only after separately
-checking chain status, fee rate and transaction acceptance.
+If someone else runs the service, ask them for its key instead of fetching it. Back up both seeds and `contract.json`, and store `recovery.seed` offline.
 
-Bitcoin policy commands print JSON. Failures after argument parsing print
-`{"error":"..."}`, diagnostic stderr and a nonzero exit. Clap usage errors print
-normal stderr usage. `parent-txid-verified` proves parent **content**, not active
-chain membership, confirmation, consensus validity or unspentness;
-`chain_status_verified` is always false.
+### Fund and spend
 
-## Liquid policy workflow
-
-Compile programs for `liquid-policy-v1`. The network defaults to `liquidtestnet`;
-`liquid` is also supported. See the [Liquid profile](../policy/LIQUID.md) for
-disclosure proofs, asset semantics and creation schemas.
-
-`liquid-policy registry` prints the manifest. Other operations, except
-`generate-blinding-key`, accept `--request-file path.json`. A transaction request
-has this shape:
-
-```json
-{
-  "profile": "liquid-policy-v1",
-  "network": "liquidtestnet",
-  "program": "<standard-base64 compiled Liquid policy>",
-  "redeem_script_hex": "<exact committed bytes>",
-  "base_public_key_hex": "<known base x-only key>",
-  "pset_hex": "<PSET with full parents and disclosure proofs>",
-  "input_index": 0,
-  "user_pubkey": "<user x-only key>",
-  "user_leaf_hash_hex": "<raw Elements recovery leaf hash>",
-  "witness": "<standard-base64 witness; empty for a witness-free program>"
-}
+```bash
+unchained address --contract contract.json | jq -r .address
 ```
 
-Optional `profile_hash` pins the compiled fingerprint. `address` can add
-`blinding_public_key_hex` for a confidential address. `create` uses a separate
-request shape with full parents and optional local blinding secrets; keep these
-creation files private. Receiving secrets are not sent to the service.
+Send Testnet4 coins there and wait for a confirmation. Then build a payment, review it, and have it co-signed:
 
-| `liquid-policy` operation | Behavior |
+```bash
+unchained pay --contract contract.json --esplora "$ESPLORA" --to "<address>:10000" > payment.json
+unchained review --contract contract.json --transaction payment.json
+unchained cosign --contract contract.json --transaction payment.json \
+  --service "$SERVICE" --seed user.seed > signed.json
+unchained broadcast signed.json --esplora "$ESPLORA"
+```
+
+`pay` returns what is left to the contract. If you try to pay 60,000 sats, `cosign` fails with `policy rejected`.
+
+If the policy makes coins wait, give `pay` the number of blocks with `--sequence`.
+
+### Recover
+
+Once the coins are 144 blocks old, the recovery key can move them without the service:
+
+```bash
+unchained recover --contract contract.json --esplora "$ESPLORA" \
+  --recovery-seed recovery.seed --to "<address>" > recovered.json
+unchained broadcast recovered.json --esplora "$ESPLORA"
+```
+
+Check the `fee` in `recovered.json` before you broadcast, because the fee rate comes from the Esplora server.
+
+| Output | Meaning |
 | --- | --- |
-| `registry` | Print the local registry and fingerprint. |
-| `generate-blinding-key` | Generate a receiving keypair locally; keep the secret private. |
-| `address`, `tweak` | Derive the funding address or service key locally. |
-| `capabilities` | Check the remote manifest, network, genesis hash and known base key. |
-| `create` | Build and blind a multi-asset PSET with disclosure proofs. |
-| `prepare`, `approval-hash` | Verify evidence and produce the local context or approval hashes. |
-| `evaluate` | Evaluate the witnessed policy locally. |
-| `sign` | Evaluate locally, request a service signature and verify the returned PSET and signature. |
-| `user-sign` | Verify the service signature and add the user's signature using `--secret-key-file`. |
-| `finalize` | Verify proofs and both signatures for every input, then produce transaction hex. |
+| `coins_left` | One transaction moves up to 200 coins. Run `recover` again for the rest |
+| `too_young` | Coins that are still within the recovery delay |
+| `dust` | Coins that cost more to spend than they're worth |
+| `unlisted` | Addresses with too many coins for the Esplora server. Try another server |
 
-Only `capabilities` and `sign` contact the service. They accept `--service`,
-defaulting to `http://127.0.0.1:30431`.
+If coins are missing, search further with `--gap 1000`.
 
-```bash
-cargo run --quiet -p cli -- liquid-policy registry
-cargo run --quiet -p cli -- liquid-policy capabilities --request-file request.json
-cargo run --quiet -p cli -- liquid-policy prepare --request-file request.json
-cargo run --quiet -p cli -- liquid-policy evaluate --request-file request.json
-cargo run --quiet -p cli -- liquid-policy sign --request-file request.json
-```
+## Liquid
 
-Update `pset_hex` with each returned PSET and repeat `sign` and `user-sign` for
-every input before `finalize`. Approval signatures use decoded J53/J54 digest
-bytes, as in the Bitcoin workflow.
+Use `--network liquidtestnet` and an Esplora server for Liquid Testnet. The contract needs some L-BTC for fees.
 
-## Demo
+- Name the asset in payments: `--to "<address>:1000:<asset ID>"`.
+- Limit other assets with `rules --limit "<amount>:<asset ID>"`. Once there is any limit, assets without one can't be spent.
+- With `rules --pay-only`, give `pay` the recipient's unconfidential address.
+- Set the recovery delay with `--recovery-intervals`, in units of 512 seconds. 5,063 are about 30 days.
+- `coins` lists coins that their sender blinded for someone else under `unreadable`. Only the sender can help to spend them.
 
-Provision a unique private service key following the
-[startup instructions](../service/README.md#starting-the-service), then run:
+`recover` moves up to nine assets and L-BTC at a time. If there are more, it lists them and you choose with `--asset <asset ID>`. Start with the most valuable: every transaction needs L-BTC for its fee, and `recover` warns you before it spends the last of it.
+
+## Approvals
+
+A policy can require approval from other people. `--approver` takes an approver's x-only public key, and `--key-file` a file with their secret key, both in hex:
 
 ```bash
-cd service
-cargo run --quiet -- start
-# In another terminal, from the repository root:
-./cli/scripts/demo_btc.sh --help
+unchained rules --network testnet4 --approver "$ALICE" --approver "$BOB" --threshold 1 > policy.simf
+# … create and fund the contract, build payment.json …
+unchained approval-request --contract contract.json --transaction payment.json > request.json
+
+# Alice, with her own copy of contract.json:
+unchained approve --contract contract.json request.json                     # shows the transaction
+unchained approve --contract contract.json request.json --key-file alice.key > alice.json
+
+unchained cosign --contract contract.json --transaction payment.json --source policy.simf \
+  --approver "$ALICE" --approver "$BOB" --approval alice.json \
+  --service "$SERVICE" --seed user.seed > signed.json
 ```
 
-The Bitcoin script requires `cargo` and `jq`. It defaults to Testnet4 and has
-three modes: `address`, `review` (default) and `sign`. Its `--help` lists the
-required environment variables for the program, script data, base service key,
-user key and recovery hash. `review` and `sign` also require a PSBT and witness;
-`sign` requires a private user key file.
+List the approvers in the same order each time.
 
-The script handles one input. It does not fetch faucet funds or broadcast, and
-`review` does not request a signature. Use the commands above for multi-input
-spends or Liquid.
+## Custom jets
 
-## Licence
+If the policy uses jets from the service's [plugin](../core/README.md), give the same plugin to every command except `recover`:
 
-See the [LICENCE](../LICENCE) file for details.
+```bash
+unchained contract-new --jets libexample.so --source custom.simf …
+unchained cosign --jets libexample.so --contract contract.json …
+```
+
+A plugin runs with your rights, so only use one that you trust.
