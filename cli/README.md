@@ -75,7 +75,7 @@ Check the `fee` in `recovered.json` before you broadcast, because the fee rate c
 | `coins_left` | One transaction moves up to 200 coins. Run `recover` again for the rest |
 | `too_young` | Coins that are still within the recovery delay |
 | `dust` | Coins that cost more to spend than they're worth |
-| `unlisted` | Addresses with too many coins for the Esplora server. Try another server |
+| `unlisted` | On Liquid, addresses with too many coins for the Esplora server. Try another server |
 
 If coins are missing, search further with `--gap 1000`.
 

@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
+bdk_esplora = { version = "0.22.3", default-features = false, features = ["std", "blocking-https-native"] }
 clap = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true }
