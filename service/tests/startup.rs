@@ -165,3 +165,12 @@ fn unusable_jet_plugins_exit_unsuccessfully() {
             .assert_failure(&format!("Failed to load jet plugin {}", path.display()));
     }
 }
+
+/// Deployed configurations must keep working.
+#[test]
+fn bitcoin_network_names_ignore_case() {
+    let directory = test_directory();
+    let contents = configuration(&hex::encode(KEY), 0).replace("testnet4", "Testnet4");
+    let file = write_configuration(directory.path(), &contents);
+    ServiceProcess::spawn(directory.path(), Some(file.path())).wait_until_listening();
+}

@@ -93,7 +93,8 @@ async fn start(config_path: PathBuf) -> Result<(), String> {
 }
 
 fn network(chain: &str, name: &str) -> Result<Network, String> {
-    name.parse()
+    name.to_lowercase()
+        .parse()
         .map_err(|e| format!("Failed to parse {chain} network: {e}"))
 }
 
