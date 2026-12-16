@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-16)
 
 Contracts, programs, requests and files from 0.1 don't work with 0.2.
 
