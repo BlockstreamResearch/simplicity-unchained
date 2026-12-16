@@ -1,21 +1,16 @@
 # Contributing to Simplicity Unchained
 
-Contributions of all kinds are welcome — bug reports, documentation improvements, and tests.
+Bug reports, documentation, tests and code are all welcome.
 
-## Project Structure
+The [README](README.md#repository) describes the directories. Keep changes to one crate where you can.
 
-The workspace is organised into focused crates. Keep changes scoped to the appropriate crate and discuss cross-crate changes in an issue first.
-
-- [`policy`](policy/README.md): Portable `bitcoin-policy-v1` registry and verified context.
-- [`core`](core/README.md): Policy execution adapter and shared Bitcoin/Elements primitives.
-- [`service`](service/README.md): Axum HTTP service exposing separate Bitcoin/Liquid policy APIs and the version endpoint.
-- [`cli`](cli/README.md): Primary `policy` workflow and key generation.
+Funded addresses depend on the derivation and checks in `policy`. Never change [its test vectors](policy/tests/frozen.txt) for an existing profile version. Add a new version instead.
 
 ## Issues
 
-If this is just a bug report or a feature request, please open an issue first so it can be discussed. PRs for bug fixes are also welcome and can be discussed directly in the PR. However, for larger changes, it is better to open an issue first to discuss the proposed change before implementing it.
+Open an issue first for bug reports, feature requests and larger changes. Small fixes can go straight to a pull request.
 
-### Pull Requests
+## Pull Requests
 
 1. Fork the repository and create a branch from `development`.
 2. Make your changes, including tests where applicable.
@@ -32,46 +27,9 @@ If this is just a bug report or a feature request, please open an issue first so
 - Adding a new dependency requires justification. Prefer `[workspace.dependencies]` entries and avoid floating version requirements.
 - Add unit tests under a `#[cfg(test)]` module in the same file.
 
-## Running the Service Locally
+## Running
 
-First follow the service's [key-provisioning instructions](service/README.md#starting-the-service).
-The repository no longer supplies an active configuration or a usable signing key.
-
-```bash
-cd service
-cargo run --quiet -- start
-```
-
-The service reads `config.toml` from the current directory by default. You can point it at a custom file with `--config`:
-
-```bash
-cargo run --quiet -- start --config path/to/your/config.toml
-```
-
-To exercise the policy CLI against a matching Testnet4 service, follow the
-[demo's artifact requirements](cli/README.md#demo):
-
-```bash
-./cli/scripts/demo_btc.sh --help
-# With reviewed policy artifacts configured:
-./cli/scripts/demo_btc.sh review
-```
-
-## Docker
-
-The multi-stage `Dockerfile` builds the `service` binary. To build and run:
-
-```bash
-docker build -t simplicity-unchained-service .
-docker run --rm -p 30431:30431 \
-  --mount type=bind,src=/absolute/path/to/service-config.toml,dst=/app/config.toml,readonly \
-  simplicity-unchained-service
-```
-
-Provision the host configuration outside the Docker build context with a unique
-signing key; see the service [Docker instructions](service/README.md#docker).
-The container runs as a non-root user (`uid=1000`). Ensure the private mounted
-configuration is readable by that user. An unconfigured container exits unsuccessfully.
+See the [service](service/README.md#start) and the [command-line walkthrough](cli/README.md).
 
 ## Reporting Bugs
 

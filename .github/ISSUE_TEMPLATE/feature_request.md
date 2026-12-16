@@ -16,7 +16,7 @@ assignees: ""
 
 ## Affected crate(s)
 
-<!-- Which crate(s) would this touch? core / service / cli -->
+<!-- Which crate(s) would this touch? service / client / cli / policy / core -->
 
 ## Alternatives considered
 
