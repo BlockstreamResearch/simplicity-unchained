@@ -2,86 +2,72 @@ use jet_plugin_abi::utils::Bytes;
 use jet_plugin_abi::{BaseSet, JetEnv};
 use simplicity::elements::encode::serialize;
 use simplicity::ffi::CFrameItem;
-use simplicity::jet::JetEnvironment;
+use simplicity::jet::{Bitcoin, Elements, JetEnvironment};
 
 use super::PluginTrait;
 use super::jet::PluginJet;
 use super::loaded::CustomJet;
 use super::trampolines::CustomJetSlots;
-use crate::jets::base::{AsBaseEnv, BaseJet, base_c_jet_ptr};
-use crate::jets::bitcoin::CoreExtension;
-use crate::jets::elements::ElementsExtension;
+use crate::base::{AsBaseEnv, BaseJet, base_c_jet_ptr};
 
 /// A base jet set plugins can extend, with the data custom jets get to see.
 pub trait PluginBase: BaseJet {
     /// The ABI identifier of this set.
     const ABI_BASE_SET: BaseSet;
 
-    fn redeem_script(env: &Self::Env) -> &[u8];
-
-    /// Consensus-serialized spending transaction, empty if the environment has none.
+    /// The consensus-serialized transaction.
     fn tx(env: &Self::Env) -> Vec<u8>;
 
     fn input_index(env: &Self::Env) -> u32;
 }
 
-impl PluginBase for CoreExtension {
+impl PluginBase for Bitcoin {
     const ABI_BASE_SET: BaseSet = BaseSet::Bitcoin;
 
-    fn redeem_script(env: &Self::Env) -> &[u8] {
-        env.redeem_script.as_bytes()
-    }
-
     fn tx(env: &Self::Env) -> Vec<u8> {
-        simplicity::bitcoin::consensus::serialize(&env.env.tx)
+        simplicity::bitcoin::consensus::serialize(env.tx())
     }
 
     fn input_index(env: &Self::Env) -> u32 {
-        env.env.input_index
+        env.ix()
     }
 }
 
-impl PluginBase for ElementsExtension {
+impl PluginBase for Elements {
     const ABI_BASE_SET: BaseSet = BaseSet::Elements;
 
-    fn redeem_script(env: &Self::Env) -> &[u8] {
-        env.redeem_script.as_bytes()
-    }
-
     fn tx(env: &Self::Env) -> Vec<u8> {
-        serialize(env.env.tx())
+        serialize(env.tx())
     }
 
     fn input_index(env: &Self::Env) -> u32 {
-        env.env.ix()
+        env.ix()
     }
 }
 
 /// Environment for programs using the jets of plugin `S`.
 pub struct PluginEnv<S: PluginTrait> {
     inner: <S::Base as BaseJet>::Env,
+    script: Vec<u8>,
     tx: Vec<u8>,
 }
 
 impl<S: PluginTrait> PluginEnv<S> {
-    pub fn new(inner: <S::Base as BaseJet>::Env) -> Self {
+    /// Custom jets see `script` as the script being spent.
+    pub fn new(inner: <S::Base as BaseJet>::Env, script: Vec<u8>) -> Self {
         let tx = S::Base::tx(&inner);
-        Self { inner, tx }
-    }
-
-    pub fn inner(&self) -> &<S::Base as BaseJet>::Env {
-        &self.inner
+        Self { inner, script, tx }
     }
 
     pub(super) fn call(&self, jet: &CustomJet, dst: &mut CFrameItem, src: CFrameItem) -> bool {
         let env = JetEnv {
-            redeem_script: bytes(S::Base::redeem_script(&self.inner)),
+            redeem_script: bytes(&self.script),
             tx: bytes(&self.tx),
             input_index: S::Base::input_index(&self.inner),
         };
 
-        // SAFETY: `env` outlives the call; plugins are operator-trusted to follow the ABI,
-        // including staying within their frames.
+        // SAFETY: `env` outlives the call. Plugins are trusted to follow the ABI and to stay
+        // within their frames.
         unsafe { (jet.func)(dst, src, &env) }
     }
 }

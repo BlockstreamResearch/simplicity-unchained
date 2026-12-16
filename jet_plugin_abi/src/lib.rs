@@ -6,10 +6,6 @@
 //!
 //! Jets receive the bit machine's frames as [`CFrameItem`]s, so host and plugin must link the
 //! same `simplicity-sys`; the host checks [`SIMPLICITY_SYS_VERSION`] at load time.
-//
-// TODO: drop the `simplicity-sys` dependency by passing opaque frames plus host read/write
-// callbacks. That decouples plugins from the host's C library version and lets the host
-// bounds-check frame access.
 mod macros;
 pub mod utils;
 
@@ -20,10 +16,10 @@ pub use simplicity_sys::c_jets::frame_ffi::CFrameItem;
 use utils::Bytes;
 
 /// Version of this ABI. The host refuses plugins built against a different one.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// Version of `simplicity-sys` this crate is pinned to; keep in sync with `Cargo.toml`.
-pub const SIMPLICITY_SYS_VERSION: &str = "0.8.0";
+pub const SIMPLICITY_SYS_VERSION: &str = "0.9.0";
 
 /// Name of the symbol every plugin exports.
 pub const DESCRIPTOR_SYMBOL: &str = "unchained_jet_plugin";
@@ -34,9 +30,9 @@ pub const DESCRIPTOR_SYMBOL: &str = "unchained_jet_plugin";
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BaseSet {
-    /// The host's Bitcoin jets.
+    /// The standard Bitcoin jets, for `bitcoin-native` contracts.
     Bitcoin = 0,
-    /// The host's Elements jets.
+    /// The standard Elements jets, for `liquid-native` contracts.
     Elements = 1,
 }
 
@@ -86,7 +82,8 @@ unsafe impl Sync for PluginDescriptor {}
 pub struct CustomJetDesc {
     /// Jet name, `[a-z0-9_]+`.
     pub name: Bytes,
-    // TODO: derive CMRs on the host from declared data instead of trusting the plugin
+    /// Identifies the jet in programs. Choose it at random, and change it whenever the jet's
+    /// behavior changes: contracts commit to it, but not to the implementation.
     pub cmr: [u8; 32],
     /// Source type in `TypeName` notation, e.g. `*ii`.
     pub source_ty: Bytes,
@@ -106,7 +103,10 @@ unsafe impl Sync for CustomJetDesc {}
 #[repr(C)]
 #[derive(Debug)]
 pub struct JetEnv {
+    /// The contract's cooperative Tapscript at address `0/0`.
     pub redeem_script: Bytes,
+    /// The consensus-serialized transaction as the policy sees it: without input witnesses,
+    /// with every contract address as `0/0`, and with explicit amounts on Liquid.
     pub tx: Bytes,
     pub input_index: u32,
 }

@@ -1,21 +1,27 @@
 [package]
-name = "core"
-version = "0.1.0"
+name = "simplicity-unchained-core"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.92.0"
+rust-version = "1.92"
+description = "Loads and runs custom Simplicity jets from native plugins"
+license = "CC0-1.0"
+repository = "https://github.com/BlockstreamResearch/simplicity-unchained"
+readme = "README.md"
 
 [lib]
 name = "simplicity_unchained_core"
-path = "src/lib.rs"
 
 [dependencies]
-hex-literal = "1.1.0"
-simplicity-lang = { workspace = true }
-thiserror = { workspace = true }
-hex = { workspace = true }
 dlopen2 = "0.8.2"
-jet_plugin_abi = { path = "../jet_plugin_abi" }
-simplicity-unchained-policy = { path = "../policy" }
+hex = { workspace = true }
+jet_plugin_abi = { path = "../jet_plugin_abi", version = "0.2.0" }
+simplicity-lang = { workspace = true }
+simplicityhl = { workspace = true, optional = true }
+thiserror = { workspace = true }
+
+[features]
+# Compile SimplicityHL programs that use a plugin's jets.
+compiler = ["dep:simplicityhl"]
 
 [dev-dependencies]
-script_jets = { path = "../plugin_tests/script_jets" }
+native_jets_bitcoin = { path = "../plugin_tests/native_jets/bitcoin" }

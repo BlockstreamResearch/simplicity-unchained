@@ -1,0 +1,12 @@
+[package]
+name = "native_jets_bitcoin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jet_plugin_abi = { path = "../../../jet_plugin_abi" }

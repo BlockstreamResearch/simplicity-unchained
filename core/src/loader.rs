@@ -14,9 +14,11 @@ pub(crate) fn load<B: PluginBase>(
     path: &Path,
     sha256: Option<[u8; 32]>,
 ) -> Result<LoadedPlugin, LoadError> {
+    // The system would look for a bare file name in its library folders, and could open another
+    // file than the one that is hashed.
+    let path = &path.canonicalize()?;
     if let Some(expected) = sha256 {
-        // TODO: the file can still change between hashing and opening; open from the hashed
-        // bytes (e.g. a memfd) if plugins ever stop being operator-trusted.
+        // The file could still change before it's opened. Whoever can do that is trusted.
         let found = sha256::Hash::hash(&std::fs::read(path)?).to_byte_array();
         if found != expected {
             return Err(LoadError::HashMismatch {

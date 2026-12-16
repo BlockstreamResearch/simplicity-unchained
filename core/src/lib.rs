@@ -1,76 +1,84 @@
-use std::str::FromStr;
+//! Custom jets loaded at runtime from native plugins.
+//!
+//! A plugin extends the standard Bitcoin or Elements jets with the jets that its
+//! [`jet_plugin_abi::PluginDescriptor`] lists. [`declare_plugin!`] declares a handle for it.
+//! [`PluginJet`] and [`PluginEnv`] then decode and run programs with both kinds of jets:
+//! standard jets run in this process's own implementation, custom jets through the C ABI.
 
-use simplicity::bitcoin::NetworkKind;
-use simplicity::elements::BlockHash;
+mod base;
+#[cfg(feature = "compiler")]
+mod compiler;
+mod decode;
+mod env;
+mod jet;
+mod loaded;
+mod loader;
+#[cfg(test)]
+mod tests;
+mod trampolines;
 
-pub mod jets;
-pub mod liquid_policy;
-pub mod plugin;
-pub mod policy;
-pub mod program;
-pub mod runner;
-pub mod utils;
+use std::fmt::Debug;
+use std::hash::Hash;
+use std::path::Path;
+use std::sync::OnceLock;
 
-#[derive(Clone, Copy, Debug)]
-pub enum ElementsNetwork {
-    Liquid,
-    LiquidTestnet,
-}
+#[cfg(feature = "compiler")]
+pub use compiler::PluginHinter;
+pub use env::{PluginBase, PluginEnv};
+pub use jet::PluginJet;
+pub use jet_plugin_abi::BaseSet;
+pub use loaded::{LoadError, LoadedPlugin, MAX_CUSTOM_JETS};
 
-impl ElementsNetwork {
-    pub fn genesis_hash(&self) -> BlockHash {
-        let data = match self {
-            ElementsNetwork::Liquid => [
-                3, 96, 32, 138, 136, 150, 146, 55, 44, 141, 104, 176, 132, 166, 46, 253, 246, 14,
-                161, 163, 89, 160, 76, 148, 178, 13, 34, 54, 88, 39, 102, 20,
-            ],
-            ElementsNetwork::LiquidTestnet => [
-                193, 177, 106, 226, 79, 36, 35, 174, 162, 234, 52, 85, 34, 146, 121, 59, 91, 94,
-                130, 153, 154, 30, 237, 129, 213, 106, 238, 82, 142, 218, 113, 167,
-            ],
-        };
+/// A plugin handle declared with [`declare_plugin!`].
+///
+/// Each handle holds at most one plugin for the lifetime of the process; plugins are never
+/// unloaded.
+pub trait PluginTrait: Copy + Ord + Hash + Debug + Send + Sync + 'static {
+    /// The base jet set the plugin extends.
+    type Base: PluginBase;
 
-        BlockHash::from_byte_array(data)
+    #[doc(hidden)]
+    fn cell() -> &'static OnceLock<LoadedPlugin>;
+
+    /// The loaded plugin, if any.
+    fn get() -> Option<&'static LoadedPlugin> {
+        Self::cell().get()
     }
-}
 
-impl FromStr for ElementsNetwork {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "liquid" => Ok(ElementsNetwork::Liquid),
-            "liquidtestnet" | "liquid_testnet" | "testnet" => Ok(ElementsNetwork::LiquidTestnet),
-            _ => Err(format!("unknown network: {}", s)),
+    /// Loads the dynamic library at `path` into this handle.
+    ///
+    /// If `sha256` is given, the file must hash to it.
+    fn load(path: impl AsRef<Path>, sha256: Option<[u8; 32]>) -> Result<(), LoadError> {
+        if Self::get().is_some() {
+            return Err(LoadError::AlreadyLoaded);
         }
+        Self::cell()
+            .set(loader::load::<Self::Base>(path.as_ref(), sha256)?)
+            .map_err(|_| LoadError::AlreadyLoaded)
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum BitcoinNetwork {
-    Mainnet,
-    Testnet,
-    Testnet4,
-}
+/// Declares a plugin handle type extending the given base jet set.
+///
+/// ```ignore
+/// declare_plugin!(pub Foo: Elements);
+/// Foo::load("libfoo.so", None)?;
+/// let program = CommitNode::decode::<_, PluginJet<Foo>>(bits)?;
+/// ```
+#[macro_export]
+macro_rules! declare_plugin {
+    ($vis:vis $name:ident : $base:ty) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        $vis struct $name;
 
-impl FromStr for BitcoinNetwork {
-    type Err = String;
+        impl $crate::PluginTrait for $name {
+            type Base = $base;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "bitcoin" => Ok(BitcoinNetwork::Mainnet),
-            "testnet" => Ok(BitcoinNetwork::Testnet),
-            "testnet4" => Ok(BitcoinNetwork::Testnet4),
-            _ => Err(format!("unknown network: {}", s)),
+            fn cell() -> &'static ::std::sync::OnceLock<$crate::LoadedPlugin> {
+                static CELL: ::std::sync::OnceLock<$crate::LoadedPlugin> =
+                    ::std::sync::OnceLock::new();
+                &CELL
+            }
         }
-    }
-}
-
-impl From<BitcoinNetwork> for NetworkKind {
-    fn from(value: BitcoinNetwork) -> Self {
-        match value {
-            BitcoinNetwork::Mainnet => Self::Main,
-            BitcoinNetwork::Testnet | BitcoinNetwork::Testnet4 => Self::Test,
-        }
-    }
+    };
 }

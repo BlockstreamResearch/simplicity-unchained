@@ -16,9 +16,9 @@ impl Bytes {
 
     /// # Safety
     ///
-    /// `ptr` must be valid for reads of `len` bytes for the whole of `'a`.
+    /// `ptr` must be null, which gives an empty slice, or valid for reads of `len` bytes for the whole of `'a`.
     pub unsafe fn as_slice<'a>(&self) -> &'a [u8] {
-        if self.len == 0 {
+        if self.len == 0 || self.ptr.is_null() {
             &[]
         } else {
             unsafe { std::slice::from_raw_parts(self.ptr, self.len) }

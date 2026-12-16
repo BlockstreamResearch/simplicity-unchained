@@ -94,7 +94,6 @@ pub(crate) struct CustomJet {
 
 /// A validated plugin: its custom jets plus lookup tables over the base and custom jets.
 pub struct LoadedPlugin {
-    base_set: BaseSet,
     base_len: usize,
     pub(crate) custom: Vec<CustomJet>,
     pub(crate) names: HashMap<String, usize>,
@@ -162,6 +161,15 @@ impl LoadedPlugin {
                 .expect("base jet encodings are prefix-free");
         }
 
+        // Other nodes' commitments. Programs could confuse them with the jet.
+        for (cmr, node) in [
+            (Cmr::iden(), "iden"),
+            (Cmr::unit(), "unit"),
+            (Cmr::witness(), "witness"),
+        ] {
+            cmrs.insert(cmr, node.into());
+        }
+
         let mut custom: Vec<CustomJet> = Vec::with_capacity(descs.len());
         let mut seen = HashSet::new();
         for (k, jet) in descs.iter().enumerate() {
@@ -194,8 +202,6 @@ impl LoadedPlugin {
                 .func
                 .ok_or(LoadError::NullFunction { name: name.into() })?;
 
-            // TODO: once the host derives CMRs (see `CustomJetDesc::cmr`), compute it here
-            // instead of trusting the plugin.
             let cmr = Cmr::from_byte_array(jet.cmr);
             if let Some(other) = cmrs.insert(cmr, name.to_string()) {
                 return Err(LoadError::DuplicateCmr {
@@ -229,17 +235,11 @@ impl LoadedPlugin {
         }
 
         Ok(Self {
-            base_set,
             base_len,
             custom,
             names,
             trie,
         })
-    }
-
-    /// The base jet set this plugin extends.
-    pub fn base_set(&self) -> BaseSet {
-        self.base_set
     }
 
     pub(crate) fn base_len(&self) -> usize {
@@ -265,7 +265,8 @@ fn encoding<J: Jet>(jet: &J) -> Vec<bool> {
 }
 
 fn validate_name(name: &[u8]) -> Option<&str> {
-    let valid = !name.is_empty()
+    // SimplicityHL identifiers don't start with a digit.
+    let valid = name.first().is_some_and(|c| !c.is_ascii_digit())
         && name.len() <= MAX_NAME_LEN
         && name
             .iter()

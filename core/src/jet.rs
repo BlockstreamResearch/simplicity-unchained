@@ -10,7 +10,7 @@ use simplicity::{BitIter, BitWriter, Cmr, Cost, decode};
 
 use super::PluginTrait;
 use super::loaded::{CustomJet, LoadedPlugin};
-use crate::jets::base::BaseJet;
+use crate::base::BaseJet;
 
 /// A jet of plugin `S`: a base jet of `S::Base` or one of the plugin's custom jets.
 ///
@@ -23,7 +23,7 @@ pub struct PluginJet<S> {
     _plugin: PhantomData<fn() -> S>,
 }
 
-enum Kind<B: 'static> {
+pub(super) enum Kind<B: 'static> {
     Base(&'static B),
     Custom(&'static CustomJet),
 }
@@ -40,7 +40,7 @@ impl<S: PluginTrait> PluginJet<S> {
         S::get().expect("a PluginJet only exists once its plugin is loaded")
     }
 
-    fn kind(&self) -> Kind<S::Base> {
+    pub(super) fn kind(&self) -> Kind<S::Base> {
         let base = <S::Base as BaseJet>::ALL;
         match self.index.checked_sub(base.len()) {
             None => Kind::Base(&base[self.index]),

@@ -1,9 +1,7 @@
 //! One trampoline per custom jet position, see `PluginEnv::c_jet_ptr`.
-//
-// TODO: generate the table with a proc macro if plugins need more than 32 custom jets.
 use super::MAX_CUSTOM_JETS;
 use super::env::PluginEnv;
-use crate::jets::base::JetFn;
+use crate::base::JetFn;
 use simplicity::ffi::CFrameItem;
 
 /// Runs custom jet `IDX` of `Plugin`.
