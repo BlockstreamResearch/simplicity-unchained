@@ -32,6 +32,7 @@ pub struct Esplora {
 /// The confirmed coins of a contract.
 #[derive(Clone, Debug)]
 pub struct Coins {
+    /// Coins that the contract can spend.
     pub coins: Vec<Coin>,
     /// How many coins were left out because of [`Esplora::min_age`].
     pub too_young: usize,
@@ -82,6 +83,7 @@ impl Status {
 }
 
 impl Esplora {
+    /// Connects to the API at this URL.
     pub fn new(base: &str) -> Result<Self> {
         let http = reqwest::blocking::Client::builder()
             .build()
@@ -89,6 +91,7 @@ impl Esplora {
         Self::with_client(base, http)
     }
 
+    /// Uses your own HTTP client, for example with a proxy or a time limit.
     pub fn with_client(base: &str, http: reqwest::blocking::Client) -> Result<Self> {
         let base = base_url(base, true)?;
         Ok(Self {

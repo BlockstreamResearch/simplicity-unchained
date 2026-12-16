@@ -18,7 +18,9 @@ pub enum Error {
     InsufficientFunds {
         /// Asset ID.
         asset: String,
+        /// In the asset's smallest units.
         available: u64,
+        /// In the asset's smallest units, fee included.
         required: u64,
     },
     /// The service answered something that doesn't match the local result. Don't sign,
@@ -28,9 +30,11 @@ pub enum Error {
     /// The service or Esplora refused the request.
     #[error("request failed with HTTP {status}: {message}")]
     Service {
+        /// HTTP status code.
         status: u16,
         /// The service's stable error code, such as `policy_rejected`.
         code: Option<String>,
+        /// Explanation for people.
         message: String,
     },
     /// The request couldn't be sent or the answer couldn't be read.
@@ -38,6 +42,7 @@ pub enum Error {
     Transport(String),
 }
 
+/// A result with the SDK's [`enum@Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {

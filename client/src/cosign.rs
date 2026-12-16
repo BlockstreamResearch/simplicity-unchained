@@ -39,6 +39,7 @@ impl<S: CheckedSpend> CosignRequest<S> {
         })
     }
 
+    /// Path of the request at the service.
     pub fn path(&self) -> &str {
         &self.path
     }

@@ -34,9 +34,13 @@ const BLINDING_ATTEMPTS: usize = 100;
 /// A coin of the contract with its amount.
 #[derive(Clone, Debug)]
 pub struct Coin {
+    /// Where the coin is.
     pub outpoint: OutPoint,
+    /// The contract address that holds it.
     pub path: Path,
+    /// The output as it is on-chain.
     pub output: TxOut,
+    /// Its asset, amount and blinding factors.
     pub secrets: TxOutSecrets,
 }
 
@@ -127,6 +131,7 @@ impl<'a> SpendBuilder<'a> {
         builder
     }
 
+    /// Adds a payment, in the asset's smallest units.
     pub fn pay(mut self, address: &Address, asset: AssetId, value: u64) -> Self {
         self.payments.push((address.clone(), asset, value));
         self

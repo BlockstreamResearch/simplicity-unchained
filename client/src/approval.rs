@@ -27,13 +27,17 @@ pub struct ApprovalRequest {
     pub transaction: String,
     /// One of the contract's inputs.
     pub input: usize,
+    /// What the approver signs.
     pub digest: Digest,
 }
 
+/// An approver's answer. Give the approvals to [`approvals_witness`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Approval {
+    /// The approver's x-only key in hex.
     pub public_key: String,
+    /// Schnorr signature in hex.
     pub signature: String,
 }
 
