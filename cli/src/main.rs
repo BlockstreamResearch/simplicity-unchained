@@ -2,6 +2,7 @@
 //! works on Bitcoin and Liquid and prints JSON.
 
 mod commands;
+mod wallet;
 
 use clap::Parser;
 

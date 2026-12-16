@@ -1,190 +1,107 @@
-//! A stock BDK wallet owns a contract: addresses, coins, change, user signatures. The SDK only
-//! talks to the service and finalizes.
+//! What applications do: BDK owns the contract's addresses, coins, change and signatures, and the
+//! SDK adds the service's.
 
+mod bitcoin_coins;
 #[path = "../../policy/tests/common/mod.rs"]
 mod common;
 
 use std::collections::BTreeMap;
 
-use bdk_wallet::{
-    KeychainKind, SignOptions, Wallet,
-    bitcoin::{
-        Amount, BlockHash, FeeRate, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid,
-        absolute::LockTime, consensus::serialize, hashes::Hash, transaction::Version,
-    },
-    chain::{BlockId, ConfirmationBlockTime},
-    test_utils::{insert_anchor, insert_checkpoint, insert_tx},
-};
+use bitcoin_coins::BitcoinWallet;
 use common::*;
 use simplicity_unchained_client::{
     CheckedSpend as _, Contract, ContractSpec, Delay, Network, Path, Rules,
-    bitcoin::{self, Spend},
+    bitcoin::{
+        self, Amount, FeeRate, Psbt, ScriptBuf, Spend,
+        bdk_wallet::{KeychainKind, coin_selection::LargestFirstCoinSelection},
+    },
 };
 
 const NETWORK: Network = Network::Testnet4;
+const WAIT: Delay = Delay::Blocks(144);
 
-/// The contract's descriptor with the user's private key, so that BDK signs.
-fn wallet(contract: &Contract) -> Wallet {
-    let public = contract.user_key().1.to_string();
-    let descriptor = contract.descriptor();
-    let descriptor = descriptor.split('#').next().unwrap();
-    let signing = descriptor.replace(&public, &account(NETWORK, USER).to_string());
-    assert_ne!(signing, descriptor);
-    let branch = |change: &str| signing.replace("<0;1>", change);
-    Wallet::create(branch("0"), branch("1"))
-        .network(bdk_wallet::bitcoin::Network::Testnet4)
-        .create_wallet_no_persist()
-        .unwrap()
+fn contract() -> Contract {
+    let policy = Rules::new(NETWORK).limit(150_000).wait(WAIT).compile();
+    Contract::from_spec(ContractSpec {
+        program: policy.unwrap().program_base64(),
+        ..spec(NETWORK, "fn main() {}")
+    })
+    .unwrap()
 }
 
-fn fund(wallet: &mut Wallet, value: u64) -> Transaction {
-    let height = 1_000;
-    let block = BlockId {
-        height,
-        hash: BlockHash::from_byte_array([5; 32]),
-    };
-    insert_checkpoint(wallet, block);
-    insert_checkpoint(
-        wallet,
-        BlockId {
-            height: height + 200,
-            hash: BlockHash::from_byte_array([6; 32]),
-        },
-    );
-    let address = wallet.reveal_next_address(KeychainKind::External);
-    let tx = Transaction {
-        version: Version::TWO,
-        lock_time: LockTime::ZERO,
-        input: vec![TxIn {
-            previous_output: OutPoint::new(Txid::from_byte_array([address.index as u8 + 1; 32]), 0),
-            ..Default::default()
-        }],
-        output: vec![TxOut {
-            value: Amount::from_sat(value),
-            script_pubkey: address.script_pubkey(),
-        }],
-    };
-    insert_tx(wallet, tx.clone());
-    insert_anchor(
-        wallet,
-        tx.compute_txid(),
-        ConfirmationBlockTime {
-            block_id: block,
-            confirmation_time: 1,
-        },
-    );
-    tx
+fn pay(wallet: &mut BitcoinWallet, value: u64) -> Psbt {
+    let mut builder = wallet
+        .wallet
+        .build_tx()
+        .coin_selection(LargestFirstCoinSelection);
+    builder
+        .set_condition(bitcoin::with_service(Some(WAIT)))
+        .fee_rate(FeeRate::from_sat_per_vb_u32(2))
+        .add_recipient(ScriptBuf::new_op_return([]), Amount::from_sat(value));
+    let mut psbt = builder.finish().unwrap();
+    let key = master(NETWORK, USER);
+    psbt.sign(&key, wallet.wallet.secp_ctx()).unwrap();
+    psbt
 }
 
 #[test]
-#[allow(deprecated)]
-fn bdk_wallet_spends_from_two_addresses_with_a_rate_limit() {
-    let wait = Delay::Blocks(144);
-    let policy = Rules::new(NETWORK)
-        .limit(150_000)
-        .wait(wait)
-        .compile()
-        .unwrap();
-    let contract = Contract::from_spec(ContractSpec {
-        program: policy.program_base64(),
-        recovery_delay: Delay::Blocks(4_320),
-        ..spec(NETWORK, "fn main() {}")
-    })
-    .unwrap();
-    let mut wallet = wallet(&contract);
-    for index in 0..3 {
-        assert_eq!(
-            wallet.peek_address(KeychainKind::External, index).address,
-            bitcoin::address(&contract, Path::receive(index)).unwrap()
-        );
-        assert_eq!(
-            wallet.peek_address(KeychainKind::Internal, index).address,
-            bitcoin::address(&contract, Path::change(index)).unwrap()
-        );
+fn addresses_are_the_same() {
+    let contract = contract();
+    let wallet = BitcoinWallet::new(contract.clone(), &[]).wallet;
+    for index in [0, 1, 2, 1_000] {
+        for (keychain, path) in [
+            (KeychainKind::External, Path::receive(index)),
+            (KeychainKind::Internal, Path::change(index)),
+        ] {
+            let expected = bitcoin::address(&contract, path).unwrap();
+            assert_eq!(wallet.peek_address(keychain, index).address, expected);
+        }
     }
-    let parents = [fund(&mut wallet, 100_000), fund(&mut wallet, 100_000)];
+    let liquid = common::contract(Network::LiquidTestnet, "fn main() {}");
+    assert!(bitcoin::wallet(&liquid).is_err());
+}
 
-    let build = |wallet: &mut Wallet, pay: u64| {
-        // The cooperative script is the second way to spend, after the unspendable key.
-        let path = |keychain| {
-            let policy = wallet.policies(keychain).unwrap().unwrap();
-            BTreeMap::from([(policy.id, vec![1])])
-        };
-        let (external, internal) = (path(KeychainKind::External), path(KeychainKind::Internal));
-        let mut builder = wallet.build_tx();
-        builder
-            .policy_path(external, KeychainKind::External)
-            .policy_path(internal, KeychainKind::Internal)
-            .fee_rate(FeeRate::from_sat_per_vb(2).unwrap())
-            .set_exact_sequence(bdk_wallet::bitcoin::Sequence(wait.sequence()))
-            .add_recipient(ScriptBuf::new_op_return([]), Amount::from_sat(pay));
-        builder.finish().unwrap()
-    };
+#[test]
+fn the_service_signs_what_bdk_built_and_signed() {
+    let coins = [(Path::receive(0), 100_000), (Path::change(3), 100_000)];
+    let mut wallet = BitcoinWallet::new(contract(), &coins);
 
-    let over = Spend::new(&contract, build(&mut wallet, 150_000)).unwrap();
+    let over = pay(&mut wallet, 150_000);
+    let over = Spend::new(&wallet.contract, over).unwrap();
     assert!(over.evaluate_all(&BTreeMap::new()).is_err());
 
-    let mut psbt = build(&mut wallet, 149_000);
+    let psbt = pay(&mut wallet, 149_000);
     assert_eq!(psbt.inputs.len(), 2);
-    assert!(
-        !wallet.sign(&mut psbt, SignOptions::default()).unwrap(),
-        "the service must sign too"
-    );
-    let mut spend = Spend::new(&contract, psbt.clone()).unwrap();
-    assert!(
-        spend
-            .summary()
-            .outputs
-            .iter()
-            .any(|output| output.path.is_some_and(|path| path.change))
-    );
+    let mut unfinished = psbt.clone();
+    let outcome = wallet.wallet.try_finalize_psbt(&mut unfinished).unwrap();
+    assert!(!outcome.is_finalized(), "the service must sign too");
+
+    let mut spend = Spend::new(&wallet.contract, psbt).unwrap();
     spend.evaluate_all(&BTreeMap::new()).unwrap();
-    for input in spend.own_inputs().to_vec() {
-        assert!(
-            spend.signature(input.index, input.keys.user).is_some(),
-            "BDK signed"
-        );
+    for input in spend.own_inputs() {
+        assert!(spend.signature(input.index, input.keys.user).is_some());
     }
     // Stands in for `Cosigner::cosign`.
-    sign(&contract, &mut spend);
-
+    sign(&wallet.contract, &mut spend);
     let tx = spend.transaction().unwrap();
-    let spent: Vec<_> = tx
-        .input
-        .iter()
-        .map(|input| {
-            let parent = parents
-                .iter()
-                .find(|tx| tx.compute_txid() == input.previous_output.txid)
-                .unwrap();
-            parent.output[0].clone()
-        })
-        .collect();
-    let utxos: Vec<_> = spent
-        .iter()
-        .map(|output| bitcoinconsensus::Utxo {
-            script_pubkey: output.script_pubkey.as_bytes().as_ptr(),
-            script_pubkey_len: output.script_pubkey.len() as u32,
-            value: output.value.to_sat() as i64,
-        })
-        .collect();
-    for (index, output) in spent.iter().enumerate() {
-        bitcoinconsensus::verify_with_flags(
-            output.script_pubkey.as_bytes(),
-            output.value.to_sat(),
-            &serialize(&tx),
-            Some(&utxos),
-            index,
-            bitcoinconsensus::VERIFY_ALL_PRE_TAPROOT | bitcoinconsensus::VERIFY_TAPROOT,
-        )
-        .unwrap();
-    }
-    // BDK can also finalize by itself once the service signed.
     let mut psbt = spend.psbt().clone();
-    assert!(
-        wallet
-            .finalize_psbt(&mut psbt, SignOptions::default())
-            .unwrap()
-    );
-    assert_eq!(psbt.extract_tx().unwrap().compute_txid(), tx.compute_txid());
+    let outcome = wallet.wallet.try_finalize_psbt(&mut psbt).unwrap();
+    assert!(outcome.is_finalized(), "BDK can finalize too");
+    assert_eq!(psbt.extract_tx().unwrap(), tx);
+}
+
+/// Anyone can send small coins, and a transaction can only spend a few.
+#[test]
+fn small_coins_do_not_get_in_the_way() {
+    let coins: Vec<_> = (0..40)
+        .map(|index| {
+            (
+                Path::receive(index),
+                if index < 38 { 1_000 } else { 50_000 },
+            )
+        })
+        .collect();
+    let mut wallet = BitcoinWallet::new(contract(), &coins);
+    assert_eq!(pay(&mut wallet, 10_000).inputs.len(), 1);
+    assert_eq!(pay(&mut wallet, 60_000).inputs.len(), 2);
 }

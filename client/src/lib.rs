@@ -16,8 +16,6 @@ mod rules;
 pub use approval::{Approval, ApprovalRequest, approvals_witness};
 pub use cosign::{CosignRequest, check_capabilities, check_contract};
 pub use error::{Error, Result};
-#[cfg(feature = "blocking")]
-pub use esplora::{Coins, Esplora};
 #[cfg(feature = "async")]
 pub use http::AsyncCosigner;
 #[cfg(feature = "blocking")]

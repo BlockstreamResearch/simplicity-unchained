@@ -1,34 +1,46 @@
 # Simplicity Unchained SDK
 
-Adds Simplicity policies to a Bitcoin or Liquid wallet. Your application keeps its keys and its wallet library. The SDK creates contracts, checks the service's answers and finalizes transactions.
+Adds Simplicity policies to a [BDK](https://bitcoindevkit.org/) wallet. BDK keeps doing the wallet's work: it finds coins, builds transactions and signs. The SDK creates the contract and gets the service's signature.
+
+BDK doesn't support Liquid, so for Liquid contracts the SDK has [its own wallet functions](#liquid).
 
 ```toml
 [dependencies]
+bdk_wallet = "3.2.1"
 simplicity-unchained-client = { git = "https://github.com/BlockstreamResearch/simplicity-unchained" }
 ```
 
-| Feature | Default | Provides |
-| --- | --- | --- |
-| `blocking` | yes | `Cosigner` and `Esplora` |
-| `async` | no | `AsyncCosigner` |
-| `rustls`, `native-tls` | `rustls` | TLS for both |
-| `plugins` | no | `JetPlugin`, for [custom jets](#custom-jets) |
+## Start with a BDK wallet
 
-Without any features, the SDK does no I/O and builds for WebAssembly. Send `CosignRequest` with your own HTTP client.
+This is plain BDK. It pays someone from an ordinary wallet:
+
+```rust,no_run
+use bdk_wallet::{SignOptions, Wallet, bitcoin::{Address, Amount, Transaction, bip32::Xpriv}};
+
+# type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+fn pay(wallet: &mut Wallet, key: &Xpriv, to: &Address, amount: Amount) -> Result<Transaction> {
+    let mut builder = wallet.build_tx();
+    builder.add_recipient(to.script_pubkey(), amount);
+    let mut psbt = builder.finish()?;
+    psbt.sign(key, wallet.secp_ctx()).map_err(|(_, errors)| format!("{errors:?}"))?;
+
+    wallet.finalize_psbt(&mut psbt, SignOptions::default())?;
+    Ok(psbt.extract_tx()?)
+}
+```
+
+The next sections put the same wallet under a policy. The [BDK example](https://github.com/BlockstreamResearch/simplicity-unchained/tree/master/examples/bdk) is a complete application with both versions.
 
 ## Create a contract
 
 ```rust,no_run
 use simplicity_unchained_client::*;
 
-# fn main() -> Result<()> {
+# fn demo(seed: &[u8], recovery_seed: &[u8]) -> Result<()> {
 let network = Network::Testnet4;
 
-// At most 100,000 sats per transaction, and each coin rests for a day first.
-let policy = Rules::new(network)
-    .limit(100_000)
-    .wait(Delay::Blocks(144))
-    .compile()?;
+// At most 100,000 sats per transaction, including the fee.
+let policy = Rules::new(network).limit(100_000).compile()?;
 
 let contract = Contract::from_spec(ContractSpec {
     profile: network.chain().profile().into(),
@@ -36,14 +48,14 @@ let contract = Contract::from_spec(ContractSpec {
     program: policy.program_base64(),
     // Get this key from the service's operator through a trusted channel.
     service_key: "<service key>".into(),
-    user_key: "[<fingerprint>/87h/1h/0h]<account xpub>".into(),
-    recovery_key: "[<fingerprint>/87h/1h/0h]<another account xpub>".into(),
+    // Or any `[fingerprint/path]xpub`, for example from a hardware wallet.
+    user_key: AccountKey::from_seed(seed, network, "87'/1'/0'")?.expression(),
+    recovery_key: AccountKey::from_seed(recovery_seed, network, "87'/1'/0'")?.expression(),
     recovery_delay: Delay::Blocks(4_320),
 })?;
 
 Cosigner::new("https://cosigner.example")?.check(&contract)?; // before funding
 std::fs::write("contract.json", contract.to_json()).unwrap(); // back this up
-println!("{}", contract.descriptor());
 # Ok(()) }
 ```
 
@@ -61,53 +73,74 @@ You need the contract file to spend and to recover. Nobody can spend with it alo
 
 For anything else, write SimplicityHL and use `Policy::compile`. `Contract::from_spec` refuses a policy that is too expensive to run.
 
-## Spend with BDK
+## Spend
 
-Import `contract.descriptor()` into BDK, which then finds the coins, builds the PSBT and signs for the user. Ask the service for its signatures and finalize:
+Open the contract as a BDK wallet, then sync it and get its addresses like those of any other:
 
 ```rust,no_run
-use std::collections::BTreeMap;
-use simplicity_unchained_client::{bitcoin::Spend, *};
-
-# fn demo(contract: Contract, signed_by_bdk: bitcoin::Psbt) -> Result<()> {
-let spend = Spend::new(&contract, signed_by_bdk)?;
-println!("{:#?}", spend.summary()); // checked locally; show it to the user
-
-let cosigner = Cosigner::new("https://cosigner.example")?;
-let spend = cosigner.cosign(&contract, spend, &BTreeMap::new())?;
-let transaction = spend.transaction()?;
+# use simplicity_unchained_client::*;
+# fn demo(contract: Contract) -> std::result::Result<(), Box<dyn std::error::Error>> {
+let mut wallet = bitcoin::wallet(&contract)?.create_wallet_no_persist()?;
 # Ok(()) }
 ```
 
-[tests/bdk.rs](tests/bdk.rs) is a complete example. Build the PSBT for the descriptor's cooperative path, and set the sequence that `wait` needs. BDK can't finalize until the service has signed.
-
-## Spend without a wallet library
-
-`Esplora` finds the coins, `SpendBuilder` builds the transaction and `AccountKey` signs it. Both chains work the same way. On Liquid:
+`pay` changes in two places:
 
 ```rust,no_run
 use std::collections::BTreeMap;
-use simplicity_unchained_client::{liquid::*, *};
+use bdk_wallet::{Wallet, bitcoin::{Address, Amount, Transaction, bip32::Xpriv}};
+use simplicity_unchained_client::{CheckedSpend, Contract, Cosigner, bitcoin::{self, Spend}};
 
-# fn demo(contract: Contract, seed: &[u8], payee: Address, usdt: AssetId) -> Result<()> {
-let esplora = Esplora::new("https://blockstream.info/liquidtestnet/api")?;
-let pset = SpendBuilder::select(&contract, esplora.liquid_coins(&contract)?.coins)
-    .pay(&payee, usdt, 25_000_000)
-    .change(Path::change(0))
-    .build()?;
+# type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+fn pay(
+    wallet: &mut Wallet, key: &Xpriv, to: &Address, amount: Amount,
+    contract: &Contract, cosigner: &Cosigner,
+) -> Result<Transaction> {
+    let mut builder = wallet.build_tx();
+    builder
+        .add_recipient(to.script_pubkey(), amount)
+        .set_condition(bitcoin::with_service(None)); // 1. choose the script
+    let mut psbt = builder.finish()?;
+    psbt.sign(key, wallet.secp_ctx()).map_err(|(_, errors)| format!("{errors:?}"))?;
 
-let cosigner = Cosigner::new("https://cosigner.example")?;
-let mut spend = cosigner.cosign(&contract, Spend::new(&contract, pset)?, &BTreeMap::new())?;
-AccountKey::from_seed(seed, contract.network(), "87'/1'/0'")?.sign(&mut spend)?;
-esplora.broadcast(&spend.finalize()?)?;
-# Ok(()) }
+    // 2. Instead of `finalize_psbt`: run the policy, and let the service sign too.
+    let spend = Spend::new(contract, psbt)?;
+    println!("{:#?}", spend.summary());
+    let spend = cosigner.cosign(contract, spend, &BTreeMap::new())?;
+    Ok(spend.transaction()?)
+}
 ```
 
-`SpendBuilder::select` spends only as many coins as it needs, and `SpendBuilder::new` spends all of them. Prefer `select`, because anyone can send small coins to an address and a transaction can spend at most 32.
+- If the policy uses `wait`, pass the same delay to `with_service`, and leave out younger coins with `exclude_below_confirmations`.
+- BDK shuffles the outputs. If your policy refers to outputs by position, add `.ordering(TxOrdering::Untouched)`: the payments come first, in your order, and the change last. Policies from `Rules` don't need it.
+- A transaction can spend at most 32 coins, and anyone can send small ones to an address. Build with BDK's `LargestFirstCoinSelection` so that they don't get in the way.
 
-On Liquid, the contract needs L-BTC for the fee. `liquid_coins` lists coins that their sender blinded for someone else under `unreadable`. If the policy uses `wait`, set `Esplora::min_age` to skip coins that are too young.
+## Recover
 
-LWK doesn't support these contracts. See the [upstream issues](https://github.com/BlockstreamResearch/simplicity-unchained/blob/master/doc/lwk-upstream-issues.md).
+The recovery key spends alone, without the service. Every coin must be older than the recovery delay:
+
+```rust,no_run
+use bdk_wallet::{Wallet, bitcoin::{Address, OutPoint, Transaction, bip32::Xpriv}};
+use simplicity_unchained_client::{Contract, bitcoin};
+
+# type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+fn recover(
+    wallet: &mut Wallet, recovery_key: &Xpriv, to: &Address,
+    contract: &Contract, old_coins: &[OutPoint],
+) -> Result<Transaction> {
+    let mut builder = wallet.build_tx();
+    builder
+        .add_utxos(old_coins)?
+        .manually_selected_only()
+        .drain_to(to.script_pubkey())
+        .set_condition(bitcoin::with_recovery_key(contract));
+    let mut psbt = builder.finish()?;
+    psbt.sign(recovery_key, wallet.secp_ctx()).map_err(|(_, errors)| format!("{errors:?}"))?;
+    Ok(bitcoin::finalize_recovery(wallet, psbt)?)
+}
+```
+
+Use `finalize_recovery` and not BDK's `finalize_psbt`, which doesn't support delays in intervals and panics if a coin is unconfirmed. Keep a transaction to about 200 coins.
 
 ## Approvals
 
@@ -129,21 +162,46 @@ JetPlugin::load("libexample.so", None)?; // native code, so only load what you t
 
 Without the plugin, `Contract::from_json` can't check the contract file and fails. `Contract::from_json_for_recovery` skips that check. Use its result only to recover coins: a forged file could show a strict policy next to the addresses of a different one.
 
-## Recover
+## Liquid
 
-`SpendBuilder::recover` spends with the recovery key alone. Every coin must be older than the recovery delay. Keep a transaction to about 200 coins and, on Liquid, 10 assets:
+`liquid::Esplora` finds the coins, `liquid::SpendBuilder` builds the transaction and `AccountKey` signs it:
 
 ```rust,no_run
-use simplicity_unchained_client::{bitcoin::*, *};
+use std::collections::BTreeMap;
+use simplicity_unchained_client::{liquid::*, *};
 
-# fn demo(contract: Contract, recovery: AccountKey, safe: Address) -> Result<()> {
-let esplora = Esplora::new("https://mempool.space/testnet4/api")?;
-let old = esplora.min_age(contract.recovery_delay()).bitcoin_coins(&contract)?;
-let transaction = SpendBuilder::new(&contract, old.coins)
-    .rest_to(&safe)
-    .recover(&recovery)?;
+# fn demo(contract: Contract, seed: &[u8], payee: Address, usdt: AssetId) -> Result<()> {
+let esplora = Esplora::new("https://blockstream.info/liquidtestnet/api")?;
+let pset = SpendBuilder::select(&contract, esplora.coins(&contract)?.coins)
+    .pay(&payee, usdt, 25_000_000)
+    .change(Path::change(0))
+    .build()?;
+
+let cosigner = Cosigner::new("https://cosigner.example")?;
+let mut spend = cosigner.cosign(&contract, Spend::new(&contract, pset)?, &BTreeMap::new())?;
+AccountKey::from_seed(seed, contract.network(), "87'/1'/0'")?.sign(&mut spend)?;
+esplora.broadcast(&spend.finalize()?)?;
 # Ok(()) }
 ```
+
+- `SpendBuilder::select` spends only as many coins as it needs, and `SpendBuilder::new` spends all of them.
+- The contract needs L-BTC for the fee.
+- `coins` lists coins that their sender blinded for someone else under `unreadable`.
+- If the policy uses `wait`, set `Esplora::min_age` to skip coins that are too young.
+- To recover, pass coins older than the recovery delay to `SpendBuilder::new` and finish with `rest_to` and `recover`. Keep a transaction to about 200 coins and 10 assets.
+
+LWK doesn't support these contracts. See the [upstream issues](https://github.com/BlockstreamResearch/simplicity-unchained/blob/master/doc/lwk-upstream-issues.md).
+
+## Features
+
+| Feature | Default | Provides |
+| --- | --- | --- |
+| `blocking` | yes | `Cosigner` and `liquid::Esplora` |
+| `async` | no | `AsyncCosigner` |
+| `rustls`, `native-tls` | `rustls` | TLS for both |
+| `plugins` | no | `JetPlugin`, for [custom jets](#custom-jets) |
+
+Without any features, the SDK does no I/O and builds for WebAssembly. Send `CosignRequest` with your own HTTP client.
 
 ## Security
 

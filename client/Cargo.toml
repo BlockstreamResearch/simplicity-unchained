@@ -3,11 +3,11 @@ name = "simplicity-unchained-client"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
-description = "SDK for Simplicity Unchained: add Simplicity policies to Bitcoin and Liquid wallets"
+description = "Adds Simplicity Unchained policies to BDK wallets, and to Liquid"
 license = "CC0-1.0"
 repository = "https://github.com/BlockstreamResearch/simplicity-unchained"
 readme = "README.md"
-keywords = ["bitcoin", "liquid", "simplicity", "taproot", "cosigner"]
+keywords = ["bitcoin", "bdk", "simplicity", "taproot", "liquid"]
 categories = ["cryptography::cryptocurrencies"]
 
 [lib]
@@ -16,7 +16,7 @@ path = "src/lib.rs"
 
 [features]
 default = ["blocking", "rustls"]
-# Blocking HTTP clients: `Cosigner` and `Esplora`.
+# Blocking HTTP clients: `Cosigner` and `liquid::Esplora`.
 blocking = ["dep:reqwest", "reqwest/blocking"]
 # Async HTTP client: `AsyncCosigner`.
 async = ["dep:reqwest"]
@@ -29,6 +29,7 @@ plugins = ["dep:simplicity-unchained-core", "simplicity-unchained-policy/plugins
 simplicity-unchained-policy = { path = "../policy", version = "0.2.0" }
 simplicity-unchained-core = { path = "../core", version = "0.2.0", optional = true, features = ["compiler"] }
 simplicityhl = { workspace = true }
+bdk_wallet = "3.2.1"
 hex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -38,7 +39,6 @@ reqwest = { version = "0.12.28", optional = true, default-features = false, feat
 [dev-dependencies]
 native_jets_bitcoin = { path = "../plugin_tests/native_jets/bitcoin" }
 native_jets_liquid = { path = "../plugin_tests/native_jets/liquid" }
-bdk_wallet = { version = "3.2.1", features = ["test-utils"] }
 bitcoinconsensus = "0.106"
 elements-miniscript = "0.5"
 

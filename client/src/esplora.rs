@@ -1,25 +1,23 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use serde::Deserialize;
 
 use crate::{
-    Chain, Contract, Delay, Error, Path, Result, bitcoin,
+    Contract, Delay, Error, Path, Result,
     error::invalid,
     http::{base_url, read, transport},
     kernel::simplicity::{
-        bitcoin::{
-            Amount,
-            hashes::{Hash, sha256},
-        },
+        bitcoin::hashes::{Hash as _, sha256},
         elements,
     },
-    liquid,
+    liquid::{Coin, OutPoint, Transaction, Txid, output},
 };
 
 /// Unused addresses in a row after which a search for coins stops, by default.
 const GAP: u32 = 20;
 
-/// Blocking client of an Esplora server, such as `https://mempool.space/testnet4/api`.
+/// Blocking client of a Liquid Esplora server, such as
+/// `https://blockstream.info/liquidtestnet/api`.
 ///
 /// It's trusted for which coins exist and are unspent, but not for what a transaction does:
 /// wrong amounts make the signatures invalid.
@@ -33,24 +31,24 @@ pub struct Esplora {
 
 /// The confirmed coins of a contract.
 #[derive(Clone, Debug)]
-pub struct Coins<C> {
-    pub coins: Vec<C>,
+pub struct Coins {
+    pub coins: Vec<Coin>,
     /// How many coins were left out because of [`Esplora::min_age`].
     pub too_young: usize,
     /// Outpoints of coins that their sender blinded for someone else. They can't be spent
-    /// without the sender's help. Only on Liquid.
+    /// without the sender's help.
     pub unreadable: Vec<String>,
     /// Addresses that the server refused to list, usually because they have too many coins.
     /// Try another server, or your own.
     pub unlisted: Vec<Path>,
 }
 
-/// An unspent output that an address search found.
+/// What an address search found.
+#[derive(Default)]
 struct Found {
-    txid: String,
-    vout: u32,
-    path: Path,
-    value: Option<u64>,
+    coins: Vec<(OutPoint, Path)>,
+    too_young: usize,
+    unlisted: Vec<Path>,
 }
 
 #[derive(Deserialize)]
@@ -137,7 +135,7 @@ impl Esplora {
     }
 
     /// Searches the contract's addresses for confirmed coins.
-    fn find(&self, contract: &Contract) -> Result<Coins<Found>> {
+    fn find(&self, contract: &Contract) -> Result<Found> {
         #[derive(Deserialize)]
         struct Stats {
             tx_count: u64,
@@ -152,7 +150,6 @@ impl Esplora {
             txid: String,
             vout: u32,
             status: Status,
-            value: Option<u64>,
         }
         let tip: Option<Tip> = match self.min_age {
             Some(_) => {
@@ -161,12 +158,7 @@ impl Esplora {
             }
             None => None,
         };
-        let mut found = Coins {
-            coins: Vec::new(),
-            too_young: 0,
-            unreadable: Vec::new(),
-            unlisted: Vec::new(),
-        };
+        let mut found = Found::default();
         for change in [false, true] {
             let mut unused = 0;
             for index in 0.. {
@@ -174,13 +166,9 @@ impl Esplora {
                     break;
                 }
                 let path = Path { change, index };
-                let script = match contract.chain() {
-                    Chain::Bitcoin => bitcoin::output(contract, path)?.script_pubkey.into_bytes(),
-                    Chain::Liquid => liquid::output(contract, path)?.script_pubkey.into_bytes(),
-                };
-                let mut hash = sha256::Hash::hash(&script).to_byte_array();
-                hash.reverse();
-                let base = format!("/scripthash/{}", hex::encode(hash));
+                let script = output(contract, path)?.script_pubkey;
+                let hash = sha256::Hash::hash(script.as_bytes());
+                let base = format!("/scripthash/{hash}");
                 let address: Address = self.get(&base)?;
                 if address.chain_stats.tx_count + address.mempool_stats.tx_count == 0 {
                     unused += 1;
@@ -202,55 +190,25 @@ impl Esplora {
                         found.too_young += 1;
                         continue;
                     }
-                    found.coins.push(Found {
-                        txid: utxo.txid,
-                        vout: utxo.vout,
-                        path,
-                        value: utxo.value,
-                    });
+                    let txid = utxo.txid.parse().map_err(invalid)?;
+                    found.coins.push((OutPoint::new(txid, utxo.vout), path));
                 }
             }
         }
         Ok(found)
     }
 
-    /// The confirmed coins of a Bitcoin contract.
-    pub fn bitcoin_coins(&self, contract: &Contract) -> Result<Coins<bitcoin::Coin>> {
+    /// The confirmed coins of the contract.
+    pub fn coins(&self, contract: &Contract) -> Result<Coins> {
         let found = self.find(contract)?;
-        let coins = found.coins.into_iter().map(|coin| {
-            let txid = coin.txid.parse().map_err(invalid)?;
-            let value = coin
-                .value
-                .ok_or_else(|| invalid("Esplora returned a coin without a value"))?;
-            Ok(bitcoin::Coin {
-                outpoint: bitcoin::OutPoint::new(txid, coin.vout),
-                path: coin.path,
-                value: Amount::from_sat(value),
-            })
-        });
-        Ok(Coins {
-            coins: coins.collect::<Result<_>>()?,
-            too_young: found.too_young,
-            unreadable: Vec::new(),
-            unlisted: found.unlisted,
-        })
-    }
-
-    /// The confirmed coins of a Liquid contract.
-    pub fn liquid_coins(&self, contract: &Contract) -> Result<Coins<liquid::Coin>> {
-        let mut transactions = HashMap::<String, liquid::Transaction>::new();
-        let found = self.find(contract)?;
+        let mut transactions = HashMap::<Txid, Transaction>::new();
         let (mut coins, mut unreadable) = (Vec::new(), Vec::new());
-        for found in found.coins {
-            if !transactions.contains_key(&found.txid) {
-                let hex = self.transaction_hex(&found.txid)?;
-                let bytes = hex::decode(hex.trim()).map_err(invalid)?;
-                let transaction = elements::encode::deserialize(&bytes).map_err(invalid)?;
-                transactions.insert(found.txid.clone(), transaction);
-            }
-            let outpoint = liquid::OutPoint::new(found.txid.parse().map_err(invalid)?, found.vout);
-            let transaction = &transactions[&found.txid];
-            match liquid::Coin::new(contract, transaction, outpoint, found.path) {
+        for (outpoint, path) in found.coins {
+            let transaction = match transactions.entry(outpoint.txid) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(self.transaction(&outpoint.txid)?),
+            };
+            match Coin::new(contract, transaction, outpoint, path) {
                 Ok(coin) => coins.push(coin),
                 // Anyone can send such coins, so they must not block the others.
                 Err(Error::Kernel(_)) => unreadable.push(outpoint.to_string()),
@@ -265,25 +223,24 @@ impl Esplora {
         })
     }
 
-    fn transaction_hex(&self, txid: &str) -> Result<String> {
-        self.text(self.http.get(format!("{}/tx/{txid}/hex", self.base)))
+    fn transaction(&self, txid: &Txid) -> Result<Transaction> {
+        let hex = self.text(self.http.get(format!("{}/tx/{txid}/hex", self.base)))?;
+        let bytes = hex::decode(hex.trim()).map_err(invalid)?;
+        elements::encode::deserialize(&bytes).map_err(invalid)
     }
 
-    /// Esplora's estimate for confirmation within `blocks`, in sat/vB. At least the usual
-    /// minimum of the chain.
-    pub fn fee_rate(&self, chain: Chain, blocks: u16) -> Result<f64> {
-        let minimum = match chain {
-            Chain::Bitcoin => 1.0,
-            Chain::Liquid => 0.1,
-        };
+    /// Esplora's estimate for confirmation within `blocks`, in sat/vB. At least Liquid's usual
+    /// minimum.
+    pub fn fee_rate(&self, blocks: u16) -> Result<f64> {
+        const MINIMUM: f64 = 0.1;
         let estimates: HashMap<String, f64> = self.get("/fee-estimates")?;
         let estimate = estimates
             .iter()
             .filter_map(|(target, rate)| Some((target.parse::<u16>().ok()?, *rate)))
             .filter(|(target, rate)| *target >= blocks && rate.is_finite())
             .min_by_key(|(target, _)| *target)
-            .map_or(minimum, |(_, rate)| rate);
-        Ok(estimate.max(minimum))
+            .map_or(MINIMUM, |(_, rate)| rate);
+        Ok(estimate.max(MINIMUM))
     }
 
     /// Broadcasts a finalized transaction and returns its ID.

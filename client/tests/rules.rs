@@ -1,18 +1,20 @@
-//! Every rule, on both chains, through the SDK's own transaction builders.
+//! Every rule, on both chains.
 
+mod bitcoin_coins;
 #[path = "../../policy/tests/common/mod.rs"]
 mod common;
 mod liquid_coins;
 
 use std::collections::BTreeMap;
 
+use bitcoin_coins::BitcoinWallet;
 use common::*;
 use liquid_coins::{LiquidWallet, usdt};
 use simplicity_unchained_client::{
     Approval, ApprovalRequest, Chain, CheckedSpend, Contract, ContractSpec, Delay, Digest, Error,
     Network, Path, Policy, Rules, approvals_witness,
-    bitcoin::{self, Amount, OutPoint, ScriptBuf, SpendBuilder, Txid},
-    kernel::simplicity::bitcoin::{Address, KnownHrp, hashes::Hash},
+    bitcoin::{self, ScriptBuf},
+    kernel::simplicity::bitcoin::{Address, KnownHrp},
     liquid,
 };
 
@@ -33,18 +35,6 @@ fn payee(byte: u8) -> Address {
     Address::p2tr(&secp(), key, None, KnownHrp::Testnets)
 }
 
-fn coins(values: &[u64]) -> Vec<bitcoin::Coin> {
-    values
-        .iter()
-        .enumerate()
-        .map(|(index, value)| bitcoin::Coin {
-            outpoint: OutPoint::new(Txid::from_byte_array([index as u8 + 1; 32]), 0),
-            path: Path::receive(index as u32),
-            value: Amount::from_sat(*value),
-        })
-        .collect()
-}
-
 struct Case {
     coins: Vec<u64>,
     pay: Vec<(Address, u64)>,
@@ -62,14 +52,9 @@ impl Default for Case {
 }
 
 fn bitcoin_spend(policy: &Policy, case: Case) -> bitcoin::Spend {
-    let contract = contract(BITCOIN, policy);
-    let mut builder = SpendBuilder::new(&contract, coins(&case.coins))
-        .change(Path::change(0))
-        .sequence(case.sequence);
-    for (address, value) in &case.pay {
-        builder = builder.pay(address, Amount::from_sat(*value));
-    }
-    bitcoin::Spend::new(&contract, builder.build().unwrap()).unwrap()
+    let coins = (0..).map(Path::receive).zip(case.coins);
+    let coins: Vec<_> = coins.collect();
+    BitcoinWallet::new(contract(BITCOIN, policy), &coins).spend(&case.pay, Some(case.sequence))
 }
 
 /// Whether the policy accepts the transaction. Any error but a rejection fails the test.

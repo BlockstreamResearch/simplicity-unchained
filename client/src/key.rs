@@ -13,9 +13,9 @@ use crate::{
 
 /// The user's or the recovery account key, held in memory and erased on drop.
 ///
-/// Wallets and devices that sign PSBTs themselves don't need it: pass
-/// [`AccountKey::expression`]'s equivalent from the wallet to the contract, and merge the
-/// signed PSBT with `bitcoin::Spend::merge`.
+/// [`AccountKey::expression`] gives the public key for a contract. On Bitcoin, BDK or the device
+/// that holds the key signs. [`AccountKey::sign`] is for Liquid, and for applications that keep
+/// only the account key.
 pub struct AccountKey {
     fingerprint: Fingerprint,
     path: DerivationPath,

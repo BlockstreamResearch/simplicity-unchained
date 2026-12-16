@@ -9,17 +9,17 @@ use anyhow::{Context as _, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use simplicity_unchained_client::{
-    AccountKey, Approval, ApprovalRequest, Chain, CheckedSpend, Coins, Contract, ContractSpec,
-    Cosigner, Delay, Digest, Error, Esplora, JetPlugin, Network, Path, Policy, Rules,
-    approvals_witness,
-    bitcoin::{self, Amount, FeeRate},
+    AccountKey, Approval, ApprovalRequest, Chain, CheckedSpend, Contract, ContractSpec, Cosigner,
+    Delay, Digest, Error, JetPlugin, Network, Path, Policy, Rules, approvals_witness,
+    bitcoin::{self, FeeRate},
     kernel::Error as KernelError,
     kernel::simplicity::{
         base64::{Engine as _, engine::general_purpose::STANDARD},
         bitcoin::{
             Network as BitcoinNetwork, XOnlyPublicKey,
             address::NetworkUnchecked,
-            consensus::serialize,
+            bip32::Xpriv,
+            consensus::{deserialize, serialize},
             secp256k1::{Keypair, Secp256k1, SecretKey},
         },
         elements::{
@@ -28,8 +28,10 @@ use simplicity_unchained_client::{
             secp256k1_zkp::rand::{RngCore as _, rngs::OsRng},
         },
     },
-    liquid,
+    liquid::{self, Coins, Esplora},
 };
+
+use crate::wallet::{self, Synced};
 
 #[derive(Parser)]
 #[command(
@@ -250,12 +252,12 @@ struct CoinArgs {
 }
 
 impl CoinArgs {
-    fn open(&self) -> Result<(Contract, Esplora)> {
-        Ok((load(&self.contract)?, self.esplora()?))
+    fn liquid(&self) -> Result<Esplora> {
+        Ok(Esplora::new(&self.esplora)?.gap(self.gap))
     }
 
-    fn esplora(&self) -> Result<Esplora> {
-        Ok(Esplora::new(&self.esplora)?.gap(self.gap))
+    fn bitcoin(&self, contract: &Contract) -> Result<Synced> {
+        Synced::new(contract, &wallet::client(&self.esplora), self.gap)
     }
 }
 
@@ -460,7 +462,14 @@ pub fn run(cli: Cli) -> Result<Value> {
         } => {
             let transaction = hex::decode(field(&transaction, "transaction_hex")?)
                 .context("Invalid transaction hex")?;
-            Ok(json!({ "txid": Esplora::new(&esplora)?.broadcast(&transaction)? }))
+            let txid = match deserialize::<bitcoin::Transaction>(&transaction) {
+                Ok(transaction) => {
+                    wallet::client(&esplora).broadcast(&transaction)?;
+                    transaction.compute_txid().to_string()
+                }
+                Err(_) => Esplora::new(&esplora)?.broadcast(&transaction)?,
+            };
+            Ok(json!({ "txid": txid }))
         }
     }
 }
@@ -532,18 +541,19 @@ fn seed(file: &FilePath) -> Result<Vec<u8>> {
     seed.with_context(|| format!("{} isn't a seed file from `key-new`", file.display()))
 }
 
-/// BIP-87 account 0.
-fn account(file: &FilePath, network: Network) -> Result<AccountKey> {
+/// The path of BIP-87 account 0.
+fn account_path(network: Network) -> String {
     let coin = match network {
         Network::Bitcoin => 0,
         Network::Liquid => 1776,
         _ => 1,
     };
-    Ok(AccountKey::from_seed(
-        &seed(file)?,
-        network,
-        &format!("87'/{coin}'/0'"),
-    )?)
+    format!("87'/{coin}'/0'")
+}
+
+fn account(file: &FilePath, network: Network) -> Result<AccountKey> {
+    let path = account_path(network);
+    Ok(AccountKey::from_seed(&seed(file)?, network, &path)?)
 }
 
 fn delay(blocks: Option<u16>, intervals: Option<u16>) -> Option<Delay> {
@@ -606,22 +616,19 @@ fn build_rules(network: Network, arguments: &RuleArgs) -> Result<Rules> {
 }
 
 fn coins(source: &CoinArgs) -> Result<Value> {
-    let (contract, esplora) = source.open()?;
-    let (coins, unreadable, unlisted): (Vec<_>, _, _) = match contract.chain() {
+    let contract = load(&source.contract)?;
+    Ok(match contract.chain() {
         Chain::Bitcoin => {
-            let found = esplora.bitcoin_coins(&contract)?;
-            let describe = |coin: &bitcoin::Coin| {
-                json!({
-                    "outpoint": coin.outpoint.to_string(),
-                    "path": coin.path,
-                    "value": coin.value.to_sat(),
-                })
-            };
-            let coins = found.coins.iter().map(describe).collect();
-            (coins, found.unreadable, found.unlisted)
+            let synced = source.bitcoin(&contract)?;
+            let describe = |(outpoint, path, value): (bitcoin::OutPoint, _, _)| json!({ "outpoint": outpoint.to_string(), "path": path, "value": value });
+            json!({
+                "coins": synced.coins().map(describe).collect::<Vec<_>>(),
+                "unreadable": [],
+                "unlisted": [],
+            })
         }
         Chain::Liquid => {
-            let found = esplora.liquid_coins(&contract)?;
+            let found = source.liquid()?.coins(&contract)?;
             let describe = |coin: &liquid::Coin| {
                 json!({
                     "outpoint": coin.outpoint.to_string(),
@@ -630,18 +637,21 @@ fn coins(source: &CoinArgs) -> Result<Value> {
                     "asset": coin.secrets.asset.to_string(),
                 })
             };
-            let coins = found.coins.iter().map(describe).collect();
-            (coins, found.unreadable, found.unlisted)
+            json!({
+                "coins": found.coins.iter().map(describe).collect::<Vec<_>>(),
+                "unreadable": found.unreadable,
+                "unlisted": found.unlisted,
+            })
         }
-    };
-    Ok(json!({ "coins": coins, "unreadable": unreadable, "unlisted": unlisted }))
+    })
 }
 
 /// In satoshis per 1000 virtual bytes.
-fn fee_rate(esplora: &Esplora, chain: Chain, given: Option<f64>) -> Result<u64> {
-    let rate = match given {
-        Some(rate) => rate,
-        None => esplora.fee_rate(chain, 6)?,
+fn fee_rate(source: &CoinArgs, chain: Chain, given: Option<f64>) -> Result<u64> {
+    let rate = match (given, chain) {
+        (Some(rate), _) => rate,
+        (None, Chain::Bitcoin) => wallet::fee_rate(&wallet::client(&source.esplora))?,
+        (None, Chain::Liquid) => source.liquid()?.fee_rate(6)?,
     };
     ensure!(
         rate.is_finite() && rate > 0.0 && rate <= 10_000.0,
@@ -650,8 +660,13 @@ fn fee_rate(esplora: &Esplora, chain: Chain, given: Option<f64>) -> Result<u64> 
     Ok((rate * 1000.0).ceil() as u64)
 }
 
+/// The same for BDK.
+fn bitcoin_fee_rate(rate: u64) -> FeeRate {
+    FeeRate::from_sat_per_kwu(rate.div_ceil(4))
+}
+
 /// Warns if the server kept coins back.
-fn listed<C>(found: Coins<C>) -> Vec<C> {
+fn listed(found: Coins) -> Vec<liquid::Coin> {
     for path in found.unlisted {
         eprintln!("Warning: the Esplora server refused to list the coins at address {path}");
     }
@@ -665,12 +680,9 @@ fn pay(
     rate: Option<f64>,
     sequence: Option<u32>,
 ) -> Result<Value> {
-    let (contract, mut esplora) = source.open()?;
-    if let Some(delay) = sequence.and_then(Delay::from_sequence) {
-        esplora = esplora.min_age(delay);
-    }
+    let contract = load(&source.contract)?;
     let network = contract.network();
-    let rate = fee_rate(&esplora, contract.chain(), rate)?;
+    let rate = fee_rate(source, contract.chain(), rate)?;
     let payments = payments
         .iter()
         .map(|payment| {
@@ -684,24 +696,23 @@ fn pay(
         .collect::<Result<Vec<_>>>()?;
     match contract.chain() {
         Chain::Bitcoin => {
-            let mut builder =
-                bitcoin::SpendBuilder::select(&contract, listed(esplora.bitcoin_coins(&contract)?))
-                    .change(change)
-                    .fee_rate(FeeRate::from_sat_per_kwu(rate.div_ceil(4)));
-            if let Some(sequence) = sequence {
-                builder = builder.sequence(sequence);
-            }
-            for (address, amount, asset) in payments {
-                ensure!(asset.is_none(), "Bitcoin payments have no asset");
-                builder = builder.pay(
-                    &bitcoin_address(address, network)?,
-                    Amount::from_sat(amount),
-                );
-            }
-            show(bitcoin::Spend::new(&contract, builder.build()?)?)
+            let payments = payments
+                .into_iter()
+                .map(|(address, amount, asset)| {
+                    ensure!(asset.is_none(), "Bitcoin payments have no asset");
+                    Ok((bitcoin_address(address, network)?, amount))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let synced = source.bitcoin(&contract)?;
+            let rate = bitcoin_fee_rate(rate);
+            show(synced.pay(&contract, &payments, change, rate, sequence)?)
         }
         Chain::Liquid => {
-            let coins = listed(esplora.liquid_coins(&contract)?);
+            let mut esplora = source.liquid()?;
+            if let Some(delay) = sequence.and_then(Delay::from_sequence) {
+                esplora = esplora.min_age(delay);
+            }
+            let coins = listed(esplora.coins(&contract)?);
             let mut builder = liquid::SpendBuilder::select(&contract, coins)
                 .change(change)
                 .fee_rate(rate);
@@ -782,7 +793,7 @@ fn cosign<S: CheckedSpend>(
 const RECOVERY_COINS: usize = 200;
 const RECOVERY_ASSETS: usize = 10;
 
-/// The fee for one more input in a recovery transaction. Its size is about 85 vbytes. Coins
+/// The fee for one more input in a Liquid recovery transaction. Its size is about 85 vbytes. Coins
 /// below this would cost more than they bring, and anyone can send them.
 fn input_fee(rate: u64) -> u64 {
     (rate * 85).div_ceil(1000)
@@ -798,48 +809,40 @@ fn recover(
     // Recovery has to work without the contract's plugin.
     let contract = Contract::from_json_for_recovery(&read(&source.contract)?)
         .with_context(|| format!("Invalid contract file {}", source.contract.display()))?;
-    let esplora = source.esplora()?.min_age(contract.recovery_delay());
     let network = contract.network();
-    let key = account(recovery_seed, network)?;
-    let rate = fee_rate(&esplora, contract.chain(), rate)?;
-    let nothing = |too_young: usize| {
-        format!("No coin is older than the recovery delay; {too_young} are too young")
-    };
+    let rate = fee_rate(source, contract.chain(), rate)?;
     let mut warning = None;
     let (txid, transaction, fee, left, dust, too_young, unlisted) = match contract.chain() {
         Chain::Bitcoin => {
             ensure!(assets.is_empty(), "--asset is for Liquid");
-            let found = esplora.bitcoin_coins(&contract)?;
-            let mut coins = found.coins;
-            ensure!(!coins.is_empty(), nothing(found.too_young));
-            let count = coins.len();
-            coins.retain(|coin| coin.value.to_sat() > input_fee(rate));
-            let dust = count - coins.len();
-            ensure!(
-                !coins.is_empty(),
-                "No coin is worth its fee at this fee rate"
-            );
-            coins.sort_by_key(|coin| std::cmp::Reverse(coin.value));
-            let left = coins.split_off(coins.len().min(RECOVERY_COINS));
-            let available: u64 = coins.iter().map(|coin| coin.value.to_sat()).sum();
-            let transaction = bitcoin::SpendBuilder::new(&contract, coins)
-                .fee_rate(FeeRate::from_sat_per_kwu(rate.div_ceil(4)))
-                .rest_to(&bitcoin_address(to, network)?)
-                .recover(&key)?;
-            let paid: u64 = transaction.output.iter().map(|o| o.value.to_sat()).sum();
+            let to = bitcoin_address(to, network)?;
+            let key = Xpriv::new_master(network.kind(), &seed(recovery_seed)?)?;
+            let recovered = source.bitcoin(&contract)?.recover(
+                &contract,
+                &to,
+                &key,
+                bitcoin_fee_rate(rate),
+                RECOVERY_COINS,
+            )?;
             (
-                transaction.compute_txid().to_string(),
-                serialize(&transaction),
-                available - paid,
-                left.len(),
-                dust,
-                found.too_young,
-                found.unlisted,
+                recovered.transaction.compute_txid().to_string(),
+                serialize(&recovered.transaction),
+                recovered.fee,
+                recovered.left,
+                recovered.dust,
+                recovered.too_young,
+                Vec::new(),
             )
         }
         Chain::Liquid => {
-            let found = esplora.liquid_coins(&contract)?;
-            ensure!(!found.coins.is_empty(), nothing(found.too_young));
+            let key = account(recovery_seed, network)?;
+            let esplora = source.liquid()?.min_age(contract.recovery_delay());
+            let found = esplora.coins(&contract)?;
+            ensure!(
+                !found.coins.is_empty(),
+                "No coin is older than the recovery delay; {} are too young",
+                found.too_young
+            );
             let to = liquid_address(to, network)?;
             let mut coins = found.coins;
             let pays_fee = |coin: &liquid::Coin| Some(coin.secrets.asset) == network.fee_asset();

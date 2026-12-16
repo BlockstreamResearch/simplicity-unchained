@@ -226,6 +226,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bdk_esplora"
+version = "0.22.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ac04fdd76362dccf600ccf338ff6be7ad6a0d064def5969e4b33c171718e913"
+dependencies = [
+ "bdk_core",
+ "esplora-client",
+]
+
+[[package]]
 name = "bdk_tx"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -243,7 +253,6 @@ version = "3.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a15477ebc2798b7715aa03051e08d715e1f71f6dbcfdf9c065d1c7f0194ed8d4"
 dependencies = [
- "anyhow",
  "bdk_chain",
  "bdk_tx",
  "bitcoin",
@@ -251,7 +260,6 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -475,6 +483,7 @@ name = "cli"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "bdk_esplora",
  "clap",
  "hex",
  "native_jets_bitcoin",
@@ -620,6 +629,20 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "esplora-client"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f19e3ea99dbfbef0c1ec26d83e69de0c579f6aa6aaac4f44597805fcc27e97af"
+dependencies = [
+ "bitcoin",
+ "hex-conservative 0.2.2",
+ "log",
+ "minreq",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1152,6 +1175,18 @@ dependencies = [
  "bech32",
  "bitcoin",
  "serde",
+]
+
+[[package]]
+name = "minreq"
+version = "2.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05015102dad0f7d61691ca347e9d9d9006685a64aefb3d79eecf62665de2153d"
+dependencies = [
+ "base64 0.22.1",
+ "native-tls",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

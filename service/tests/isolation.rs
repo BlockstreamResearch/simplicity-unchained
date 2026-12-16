@@ -1,5 +1,7 @@
 //! Runs hostile requests against the real service binary, including its worker processes.
 
+#[path = "../../client/tests/bitcoin_coins/mod.rs"]
+mod bitcoin_coins;
 mod common;
 #[path = "../../policy/tests/common/mod.rs"]
 mod contracts;
@@ -17,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bitcoin_coins::BitcoinWallet;
 use common::{ServiceProcess, configuration, test_directory, write_configuration};
 use contracts::{ACCOUNT, SERVICE, USER, contract};
 use liquid_coins::{LiquidWallet, usdt};
@@ -24,11 +27,8 @@ use serde_json::{Value, json};
 use simplicity_unchained_client::{
     AccountKey, AsyncCosigner, Chain, CheckedSpend, Contract, ContractSpec, Cosigner, Error,
     Network, Path, Policy, Summary,
-    bitcoin::{self, Amount, OutPoint, SpendBuilder, Txid},
-    kernel::simplicity::{
-        base64::{Engine as _, engine::general_purpose::STANDARD},
-        bitcoin::hashes::Hash,
-    },
+    bitcoin::{self, Amount},
+    kernel::simplicity::base64::{Engine as _, engine::general_purpose::STANDARD},
 };
 
 const KEY: [u8; 32] = [SERVICE; 32];
@@ -300,17 +300,9 @@ const LIQUID_POLICY: &str = "fn main() {
 const NONE: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
 
 fn bitcoin_spend(contract: &Contract, pay: u64) -> bitcoin::Spend {
-    let coins = [Path::receive(1), Path::change(2)].map(|path| bitcoin::Coin {
-        outpoint: OutPoint::new(Txid::from_byte_array([path.index as u8; 32]), 0),
-        path,
-        value: Amount::from_sat(50_000),
-    });
+    let coins = [Path::receive(1), Path::change(2)].map(|path| (path, 50_000));
     let address = bitcoin::address(contract, Path::receive(9)).unwrap();
-    let psbt = SpendBuilder::new(contract, coins)
-        .pay(&address, Amount::from_sat(pay))
-        .build()
-        .unwrap();
-    bitcoin::Spend::new(contract, psbt).unwrap()
+    BitcoinWallet::new(contract.clone(), &coins).spend(&[(address, pay)], None)
 }
 
 #[test]
@@ -385,6 +377,10 @@ fn the_service_refuses_on_its_own() {
     assert_eq!(status, 200, "{reply}");
     assert!(reply.get("signatures").is_none());
 
+    let mut expensive = bitcoin_spend(&contract, 99_500).psbt().clone();
+    expensive.unsigned_tx.output[0].value = Amount::from_sat(98_999);
+    let expensive = bitcoin::Spend::new(&contract, expensive).unwrap();
+
     let with = |pointer: &str, value: Value| {
         let mut body = valid.clone();
         match body.pointer_mut(pointer) {
@@ -399,12 +395,7 @@ fn the_service_refuses_on_its_own() {
     };
     let other_key = contracts::secret(1).x_only_public_key(&contracts::secp()).0;
     for (path, body, status, code) in [
-        (
-            "bitcoin/sign",
-            body(&bitcoin_spend(&contract, 98_999)),
-            422,
-            "policy_rejected",
-        ),
+        ("bitcoin/sign", body(&expensive), 422, "policy_rejected"),
         (
             "bitcoin/sign",
             with("/transaction", json!("AAAA")),

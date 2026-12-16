@@ -1,6 +1,8 @@
 //! The whole user journey with the real binary, against a local server that stands in for
 //! Esplora and the co-signing service.
 
+#[path = "../../client/tests/bitcoin_coins/mod.rs"]
+mod bitcoin_coins;
 #[path = "../../policy/tests/common/mod.rs"]
 mod common;
 #[path = "../../client/tests/liquid_coins/mod.rs"]
@@ -18,6 +20,7 @@ use std::{
     thread,
 };
 
+use bitcoin_coins::payment;
 use common::{SERVICE, secp, secret};
 use liquid_coins::{LiquidWallet, usdt};
 use serde_json::{Value, json};
@@ -31,6 +34,7 @@ use simplicity_unchained_client::{
     kernel::simplicity::{
         bitcoin::{
             bip32::ChildNumber,
+            constants::genesis_block,
             hashes::{Hash, sha256},
             secp256k1::Message,
         },
@@ -40,7 +44,7 @@ use simplicity_unchained_client::{
 };
 use tempfile::TempDir;
 
-/// Coins by script hash, as Esplora describes them.
+/// Liquid coins by script hash, as Esplora describes them.
 type Coins = Arc<Mutex<BTreeMap<String, Vec<Value>>>>;
 
 /// The server's newest block and its median time.
@@ -50,6 +54,8 @@ const TIP: (u64, u64) = (100_000, 1_800_000_000);
 struct Server {
     coins: Coins,
     transactions: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Bitcoin transactions as BDK reads them.
+    bitcoin: Arc<Mutex<Vec<Value>>>,
     broadcast: Arc<Mutex<Vec<String>>>,
 }
 
@@ -68,21 +74,61 @@ impl Server {
     }
 
     /// Adds a coin that confirmed long ago.
-    fn fund(&self, script: &[u8], txid: String, vout: u32, value: Option<u64>) {
-        self.fund_at(script, txid, vout, value, 50_000);
+    fn fund(&self, script: &[u8], txid: String, vout: u32) {
+        self.fund_at(script, txid, vout, 50_000);
     }
 
-    fn fund_at(&self, script: &[u8], txid: String, vout: u32, value: Option<u64>, height: u64) {
-        let mut hash = sha256::Hash::hash(script).to_byte_array();
-        hash.reverse();
+    fn fund_at(&self, script: &[u8], txid: String, vout: u32, height: u64) {
+        let hash = sha256::Hash::hash(script);
         let mut coins = self.coins.lock().unwrap();
         let status = json!({
             "confirmed": true,
             "block_height": height,
             "block_time": TIP.1 - (TIP.0 - height) * 600,
         });
-        let coin = json!({ "txid": txid, "vout": vout, "value": value, "status": status });
-        coins.entry(hex::encode(hash)).or_default().push(coin);
+        let coin = json!({ "txid": txid, "vout": vout, "status": status });
+        coins.entry(hash.to_string()).or_default().push(coin);
+    }
+
+    /// Pays Bitcoin scripts in a transaction that confirmed long ago.
+    fn fund_bitcoin(&self, outputs: &[(bitcoin::ScriptBuf, u64)]) {
+        let transaction = payment(outputs);
+        let output = |script: &bitcoin::ScriptBuf, value: u64| json!({ "value": value, "scriptpubkey": script.to_hex_string() });
+        let outputs = outputs.iter().map(|(script, value)| output(script, *value));
+        let height = 50_000;
+        self.bitcoin.lock().unwrap().push(json!({
+            "txid": transaction.compute_txid().to_string(),
+            "version": 2,
+            "locktime": 0,
+            "size": 100,
+            "weight": 400,
+            "fee": 0,
+            "vin": [{
+                "txid": transaction.input[0].previous_output.txid.to_string(),
+                "vout": 0,
+                "prevout": output(&Default::default(), 0),
+                "scriptsig": "",
+                "sequence": transaction.input[0].sequence.0,
+                "is_coinbase": false,
+            }],
+            "vout": outputs.collect::<Vec<_>>(),
+            "status": {
+                "confirmed": true,
+                "block_height": height,
+                "block_hash": block_hash(height),
+                "block_time": TIP.1 - (TIP.0 - height) * 600,
+            },
+        }));
+    }
+
+    fn bitcoin_transactions(&self, script_hash: &str) -> Vec<Value> {
+        let pays = |output: &Value| {
+            let script = hex::decode(output["scriptpubkey"].as_str().unwrap()).unwrap();
+            sha256::Hash::hash(&script).to_string() == script_hash
+        };
+        let transactions = self.bitcoin.lock().unwrap();
+        let related = |tx: &&Value| tx["vout"].as_array().unwrap().iter().any(pays);
+        transactions.iter().filter(related).cloned().collect()
     }
 
     fn answer(&self, mut stream: TcpStream) {
@@ -110,6 +156,8 @@ impl Server {
         let reply = self.route(&method, &path, &body);
         // Public Esplora servers refuse long lists.
         let status = match reply.matches("\"vout\"").count() {
+            // As mempool.space does.
+            _ if path.ends_with("/fee-estimates") => "203 Non-Authoritative Information",
             0..=500 => "200 OK",
             _ => "400 Bad Request",
         };
@@ -151,8 +199,13 @@ impl Server {
             ("GET", ["scripthash", hash, "utxo"]) => {
                 json!(self.coins.lock().unwrap()[*hash]).to_string()
             }
-            ("GET", ["blocks", "tip", "hash"]) => "ab".repeat(32),
-            ("GET", ["block", _]) => json!({ "height": TIP.0, "mediantime": TIP.1 }).to_string(),
+            ("GET", ["scripthash", hash, "txs"]) => {
+                json!(self.bitcoin_transactions(hash)).to_string()
+            }
+            ("GET", ["blocks", "tip", "hash"]) => block_hash(TIP.0),
+            ("GET", ["blocks"]) => json!([block(TIP.0)]).to_string(),
+            ("GET", ["block", _]) => block(TIP.0).to_string(),
+            ("GET", ["block-height", height]) => block_hash(height.parse().unwrap()),
             ("GET", ["tx", txid, "hex"]) => self.transactions.lock().unwrap()[*txid].clone(),
             ("GET", ["fee-estimates"]) => json!({ "1": 9.0, "6": 2.0, "144": 1.0 }).to_string(),
             ("POST", ["tx"]) => {
@@ -163,6 +216,33 @@ impl Server {
             _ => panic!("unexpected request {method} {path}"),
         }
     }
+}
+
+fn block_hash(height: u64) -> String {
+    match height {
+        0 => genesis_block(bitcoin::bdk_wallet::bitcoin::Network::Testnet4)
+            .block_hash()
+            .to_string(),
+        _ => format!("{height:064x}"),
+    }
+}
+
+fn block(height: u64) -> Value {
+    json!({
+        "id": block_hash(height),
+        "height": height,
+        "version": 2,
+        "timestamp": TIP.1,
+        "tx_count": 1,
+        "size": 100,
+        "weight": 400,
+        "merkle_root": "00".repeat(32),
+        "previousblockhash": block_hash(height - 1),
+        "mediantime": TIP.1,
+        "nonce": 0,
+        "bits": 0,
+        "difficulty": 1.0,
+    })
 }
 
 fn service_key() -> String {
@@ -279,11 +359,11 @@ fn bitcoin_journey() {
     let check = ["check", "--contract", "contract.json", "--service", &url];
     assert_eq!(shell.run(&check)["ok"], true);
 
-    for (path, value) in [(Path::receive(0), 70_000), (Path::receive(7), 30_000)] {
-        let script = bitcoin::output(&contract, path).unwrap().script_pubkey;
-        let txid = format!("{:02x}", path.index + 1).repeat(32);
-        server.fund(script.as_bytes(), txid, 0, Some(value));
-    }
+    let script = |path| bitcoin::output(&contract, path).unwrap().script_pubkey;
+    server.fund_bitcoin(&[
+        (script(Path::receive(0)), 70_000),
+        (script(Path::receive(7)), 30_000),
+    ]);
     let source = ["--contract", "contract.json", "--esplora", &url];
     let coins = shell.run(&[&["coins"], &source[..]].concat());
     assert_eq!(coins["coins"].as_array().unwrap().len(), 2);
@@ -330,6 +410,9 @@ fn bitcoin_journey() {
     );
 
     let summary = pay(50_000, "10")["summary"].clone();
+    // Policies can rely on this order.
+    assert_eq!(summary["outputs"][0]["value"], 50_000);
+    assert_eq!(summary["outputs"][1]["path"], "1/0");
     // Esplora's estimate for six blocks is 2 sat/vB.
     let fee = summary["fee"].as_u64().unwrap();
     assert!((380..400).contains(&fee), "{fee}");
@@ -375,7 +458,7 @@ fn liquid_journey() {
     for coin in &wallet.coins {
         let txid = coin.outpoint.txid.to_string();
         let script = coin.output.script_pubkey.as_bytes();
-        server.fund(script, txid.clone(), coin.outpoint.vout, None);
+        server.fund(script, txid.clone(), coin.outpoint.vout);
         let transaction = hex::encode(serialize(&wallet.funding));
         server
             .transactions
@@ -427,13 +510,18 @@ fn an_address_with_too_many_coins_does_not_hide_the_others() {
     let server = Server::default();
     let url = server.start();
     let shell = Shell::new();
-    let contract = shell.contract("testnet4", &["--limit", "60000"]);
-    for (index, count) in [(0, 501), (1, 1)] {
-        let path = Path::receive(index);
-        let script = bitcoin::output(&contract, path).unwrap().script_pubkey;
-        for vout in 0..count {
-            server.fund(script.as_bytes(), "01".repeat(32), vout, Some(1_000));
-        }
+    let wallet = LiquidWallet::new(shell.contract("liquidtestnet", &["--limit", "60000"]));
+    let coin = &wallet.coins[0];
+    let txid = coin.outpoint.txid.to_string();
+    let transaction = hex::encode(serialize(&wallet.funding));
+    let mut transactions = server.transactions.lock().unwrap();
+    transactions.insert(txid.clone(), transaction);
+    drop(transactions);
+    let script = coin.output.script_pubkey.as_bytes();
+    server.fund(script, txid, coin.outpoint.vout);
+    let crowded = liquid::output(&wallet.contract, Path::receive(0)).unwrap();
+    for vout in 0..501 {
+        server.fund(crowded.script_pubkey.as_bytes(), "01".repeat(32), vout);
     }
     let coins = shell.run(&["coins", "--contract", "contract.json", "--esplora", &url]);
     assert_eq!(coins["coins"].as_array().unwrap().len(), 1);
@@ -484,13 +572,8 @@ fn policies_with_custom_jets() {
     create(&["--jets", &plugin], "testnet4", "custom.json").unwrap();
     plugin_files::load(Chain::Bitcoin);
     let contract = read_contract(&shell.path("custom.json"));
-    let script = bitcoin::output(&contract, Path::receive(0)).unwrap();
-    server.fund(
-        script.script_pubkey.as_bytes(),
-        "01".repeat(32),
-        0,
-        Some(90_000),
-    );
+    let output = bitcoin::output(&contract, Path::receive(0)).unwrap();
+    server.fund_bitcoin(&[(output.script_pubkey, 90_000)]);
     let jets = ["--jets", plugin.as_str()];
     let with_jets = |arguments: &[&str]| shell.run(&[arguments, &jets].concat());
     let check = ["check", "--contract", "custom.json", "--service", &url];
@@ -553,11 +636,9 @@ fn dust_does_not_raise_the_recovery_fee() {
     let shell = Shell::new();
     let contract = shell.contract("testnet4", &["--limit", "60000"]);
     let script = bitcoin::output(&contract, Path::receive(0)).unwrap();
-    let script = script.script_pubkey.as_bytes();
-    server.fund(script, "01".repeat(32), 0, Some(500_000));
-    for vout in 0..199 {
-        server.fund(script, "02".repeat(32), vout, Some(330));
-    }
+    let mut coins = vec![(script.script_pubkey.clone(), 500_000)];
+    coins.extend(vec![(script.script_pubkey, 330); 199]);
+    server.fund_bitcoin(&coins);
     let recover = |rate| {
         let mut arguments = vec!["recover", "--contract", "contract.json", "--esplora", &url];
         arguments.extend(["--recovery-seed", "recovery.seed"]);
@@ -608,10 +689,10 @@ fn liquid_recovery_with_many_coins() {
         let server = Server::default();
         let txid = transaction.txid().to_string();
         for vout in 0..transaction.output.len() as u32 {
-            server.fund(script.as_bytes(), txid.clone(), vout, None);
+            server.fund(script.as_bytes(), txid.clone(), vout);
         }
         // A fresh coin that would hold up the others.
-        server.fund_at(script.as_bytes(), txid.clone(), 0, None, TIP.0);
+        server.fund_at(script.as_bytes(), txid.clone(), 0, TIP.0);
         let mut transactions = server.transactions.lock().unwrap();
         transactions.insert(txid, hex::encode(serialize(&transaction)));
         drop(transactions);
@@ -659,10 +740,8 @@ fn approvals_by_other_people() {
         "testnet4",
         &["--approver", &keys[0], "--approver", &keys[1]],
     );
-    let script = bitcoin::output(&contract, Path::receive(0))
-        .unwrap()
-        .script_pubkey;
-    server.fund(script.as_bytes(), "01".repeat(32), 0, Some(100_000));
+    let output = bitcoin::output(&contract, Path::receive(0)).unwrap();
+    server.fund_bitcoin(&[(output.script_pubkey, 100_000)]);
     let payment = shell.run(&[
         "pay",
         "--contract",
