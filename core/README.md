@@ -15,7 +15,7 @@ Create a library crate:
 crate-type = ["cdylib"]
 
 [dependencies]
-jet_plugin_abi = { git = "https://github.com/BlockstreamResearch/simplicity-unchained" }
+simplicity-unchained-jet-abi = "0.2.1"
 ```
 
 ```rust,ignore

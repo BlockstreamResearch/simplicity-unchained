@@ -9,4 +9,4 @@ path = "lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-jet_plugin_abi = { path = "../../../jet_plugin_abi" }
+simplicity-unchained-jet-abi = { path = "../../../jet_plugin_abi" }

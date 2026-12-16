@@ -1096,13 +1096,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ee5b5339afb4c41626dde77b7a611bd4f2c202b897852b4bcf5d03eddc61010"
 
 [[package]]
-name = "jet_plugin_abi"
-version = "0.2.0"
-dependencies = [
- "simplicity-sys",
-]
-
-[[package]]
 name = "js-sys"
 version = "0.3.83"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1227,14 +1220,14 @@ dependencies = [
 name = "native_jets_bitcoin"
 version = "0.1.0"
 dependencies = [
- "jet_plugin_abi",
+ "simplicity-unchained-jet-abi",
 ]
 
 [[package]]
 name = "native_jets_liquid"
 version = "0.1.0"
 dependencies = [
- "jet_plugin_abi",
+ "simplicity-unchained-jet-abi",
 ]
 
 [[package]]
@@ -1883,7 +1876,7 @@ dependencies = [
 
 [[package]]
 name = "simplicity-unchained-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bdk_wallet",
  "bitcoinconsensus",
@@ -1902,20 +1895,27 @@ dependencies = [
 
 [[package]]
 name = "simplicity-unchained-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dlopen2",
  "hex",
- "jet_plugin_abi",
  "native_jets_bitcoin",
  "simplicity-lang",
+ "simplicity-unchained-jet-abi",
  "simplicityhl",
  "thiserror",
 ]
 
 [[package]]
+name = "simplicity-unchained-jet-abi"
+version = "0.2.1"
+dependencies = [
+ "simplicity-sys",
+]
+
+[[package]]
 name = "simplicity-unchained-policy"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bitcoinconsensus",
  "elements-miniscript",

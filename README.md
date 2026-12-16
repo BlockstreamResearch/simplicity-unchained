@@ -37,7 +37,7 @@ cargo build --locked --release -p service -p cli
 | [`cli`](cli/README.md) | Command-line client |
 | [`policy`](policy/README.md) | Contract derivation, transaction checks and policy evaluation, with their specification |
 | [`core`](core/README.md) | Loader for custom jet plugins |
-| `jet_plugin_abi` | Interface that plugins implement |
+| [`jet_plugin_abi`](jet_plugin_abi/src/lib.rs) | Interface that plugins implement, published as `simplicity-unchained-jet-abi` |
 | [`examples/bdk`](examples/bdk/README.md) | A BDK wallet with a contract added to it |
 
 ## Credits

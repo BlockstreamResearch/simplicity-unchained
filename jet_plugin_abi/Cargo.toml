@@ -1,8 +1,15 @@
 [package]
-name = "jet_plugin_abi"
-version = "0.2.0"
+name = "simplicity-unchained-jet-abi"
+version = "0.2.1"
 edition = "2024"
-rust-version = "1.92.0"
+rust-version = "1.92"
+description = "Interface for native plugins that add custom jets to Simplicity Unchained policies"
+license = "CC0-1.0"
+repository = "https://github.com/BlockstreamResearch/simplicity-unchained"
+readme = "../core/README.md"
+
+[lib]
+name = "jet_plugin_abi"
 
 [dependencies]
 # Pinned exactly: plugins and host must link the same version, see `SIMPLICITY_SYS_VERSION`.

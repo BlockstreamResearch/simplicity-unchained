@@ -1,6 +1,6 @@
 [package]
 name = "simplicity-unchained-client"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.92"
 description = "Adds Simplicity Unchained policies to BDK wallets, and to Liquid"
@@ -26,8 +26,8 @@ native-tls = ["reqwest?/native-tls"]
 plugins = ["dep:simplicity-unchained-core", "simplicity-unchained-policy/plugins"]
 
 [dependencies]
-simplicity-unchained-policy = { path = "../policy", version = "0.2.0" }
-simplicity-unchained-core = { path = "../core", version = "0.2.0", optional = true, features = ["compiler"] }
+simplicity-unchained-policy = { path = "../policy", version = "0.2.1" }
+simplicity-unchained-core = { path = "../core", version = "0.2.1", optional = true, features = ["compiler"] }
 simplicityhl = { workspace = true }
 bdk_wallet = "3.2.1"
 hex = { workspace = true }
@@ -35,6 +35,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 reqwest = { version = "0.12.28", optional = true, default-features = false, features = ["charset"] }
+
+[package.metadata.docs.rs]
+features = ["async", "plugins"]
 
 [dev-dependencies]
 native_jets_bitcoin = { path = "../plugin_tests/native_jets/bitcoin" }
