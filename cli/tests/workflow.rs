@@ -73,8 +73,7 @@ impl Server {
     }
 
     fn fund_at(&self, script: &[u8], txid: String, vout: u32, value: Option<u64>, height: u64) {
-        let mut hash = sha256::Hash::hash(script).to_byte_array();
-        hash.reverse();
+        let hash = sha256::Hash::hash(script);
         let mut coins = self.coins.lock().unwrap();
         let status = json!({
             "confirmed": true,
@@ -82,7 +81,7 @@ impl Server {
             "block_time": TIP.1 - (TIP.0 - height) * 600,
         });
         let coin = json!({ "txid": txid, "vout": vout, "value": value, "status": status });
-        coins.entry(hex::encode(hash)).or_default().push(coin);
+        coins.entry(hash.to_string()).or_default().push(coin);
     }
 
     fn answer(&self, mut stream: TcpStream) {

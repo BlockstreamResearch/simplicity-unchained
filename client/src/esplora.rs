@@ -178,9 +178,7 @@ impl Esplora {
                     Chain::Bitcoin => bitcoin::output(contract, path)?.script_pubkey.into_bytes(),
                     Chain::Liquid => liquid::output(contract, path)?.script_pubkey.into_bytes(),
                 };
-                let mut hash = sha256::Hash::hash(&script).to_byte_array();
-                hash.reverse();
-                let base = format!("/scripthash/{}", hex::encode(hash));
+                let base = format!("/scripthash/{}", sha256::Hash::hash(&script));
                 let address: Address = self.get(&base)?;
                 if address.chain_stats.tx_count + address.mempool_stats.tx_count == 0 {
                     unused += 1;
