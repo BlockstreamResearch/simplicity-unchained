@@ -6,20 +6,23 @@
 //! stopped, so neither an input limit nor a blocking thread contains such a program.
 //! A child process can crash, or be killed at the deadline, without affecting the signer.
 //!
-//! The worker receives only public data over its stdin and never the signing key, so a
-//! memory-safety bug reached by a hostile program cannot read the key from the worker's
-//! memory. To sign, the worker reports whether the policy accepts the transaction; the
-//! service then derives what it signs from the original request. The worker's verdict is
-//! trusted, but it can affect only the request that the worker was started for.
+//! The worker never receives the signing key, so it isn't in the memory that a hostile program
+//! or a custom jet plugin could reach. Workers do run as the same user, so code execution in
+//! one could read the configuration file.
+//!
+//! To sign, the worker reports whether the policy accepts the transaction. The service then
+//! derives what it signs from the original request. The verdict is trusted, but affects only
+//! that request.
 //!
 //! The worker answers on stdout with a three-digit HTTP status followed by the JSON body,
 //! and logs to stderr.
 
 use std::{
+    collections::BTreeMap,
     io::{Read, Write},
     os::unix::process::ExitStatusExt,
+    path::PathBuf,
     process::ExitStatus,
-    str::FromStr,
 };
 
 use axum::{
@@ -27,14 +30,16 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
-use simplicity::bitcoin::secp256k1::XOnlyPublicKey;
-use simplicity_unchained_policy::liquid;
+use simplicity_unchained_policy::{
+    api::{ContractRequest, ErrorResponse, TransactionRequest},
+    simplicity::bitcoin::hashes::{Hash as _, sha256},
+};
 #[cfg(not(test))]
 use tokio::{io::AsyncWriteExt, process::Command};
 
 use crate::{
-    handlers::{PublicState, SignerState, liquid_policy, policy},
-    work::WorkError,
+    handlers::{self, JetPluginFile, PublicState, SignerState},
+    work::{MAX_WORKER_TIMEOUT, WorkError},
 };
 
 /// Data memory that one job may use. The heaviest admissible request needs about 10 MiB.
@@ -45,54 +50,33 @@ const MAX_WORKER_CPU_SECONDS: libc::rlim_t = 10;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Job {
-    BitcoinTweak(policy::TweakRequest),
-    BitcoinPrepare(policy::TransactionRequest),
-    BitcoinEvaluate(policy::TransactionRequest),
-    LiquidTweak(liquid_policy::TweakRequest),
-    LiquidPrepare(liquid_policy::TransactionRequest),
-    LiquidEvaluate(liquid_policy::TransactionRequest),
-    /// Evaluates the policy for a transaction that the service then signs.
-    Authorize(SignRequest),
+    Contract(ContractRequest),
+    Evaluate(TransactionRequest),
+    /// The worker evaluates the policy for a transaction that the service then signs.
+    Sign(TransactionRequest),
+    /// Describes the configured plugin when the service starts.
+    Plugin {
+        path: PathBuf,
+        sha256: [u8; 32],
+    },
 }
 
-#[derive(Serialize, Deserialize)]
-pub(crate) enum SignRequest {
-    Bitcoin(policy::TransactionRequest),
-    Liquid(liquid_policy::TransactionRequest),
-}
-
-/// The worker's verdict that a policy accepts the requested transaction.
+/// The worker's verdict that the policy accepts the requested transaction.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Authorization {
-    /// Commitment of the accepted program. The signing key is tweaked with it.
+    /// Commitment of the accepted program. The signing keys depend on it.
     pub cmr: [u8; 32],
-    pub execution_cost_milliweight: u32,
+    /// Execution costs by input index.
+    pub costs: BTreeMap<usize, u32>,
 }
 
 impl Job {
     fn execute(self, state: &PublicState) -> Reply {
         match self {
-            Self::BitcoinTweak(request) => policy::tweak_reply(state, request),
-            Self::BitcoinPrepare(request) => policy::prepare_reply(state, request),
-            Self::BitcoinEvaluate(request) => policy::evaluate_reply(state, request),
-            Self::LiquidTweak(request) => liquid_policy::tweak_reply(state, &request),
-            Self::LiquidPrepare(request) => liquid_policy::prepare_reply(state, &request),
-            Self::LiquidEvaluate(request) => liquid_policy::evaluate_reply(state, &request),
-            Self::Authorize(SignRequest::Bitcoin(request)) => {
-                policy::authorize_reply(state, &request)
-            }
-            Self::Authorize(SignRequest::Liquid(request)) => {
-                liquid_policy::authorize_reply(state, &request)
-            }
-        }
-    }
-}
-
-impl SignRequest {
-    fn sign(self, state: &SignerState, authorization: &Authorization) -> Reply {
-        match self {
-            Self::Bitcoin(request) => policy::sign_reply(state, &request, authorization),
-            Self::Liquid(request) => liquid_policy::sign_reply(state, &request, authorization),
+            Self::Contract(request) => handlers::contract_reply(state, request),
+            Self::Evaluate(request) => handlers::evaluate_reply(state, &request),
+            Self::Sign(request) => handlers::authorize_reply(state, &request),
+            Self::Plugin { path, sha256 } => handlers::plugin_reply(path, sha256),
         }
     }
 }
@@ -140,21 +124,8 @@ impl IntoResponse for Reply {
 /// Everything a worker receives. It must never contain the signing key.
 #[derive(Serialize, Deserialize)]
 struct Envelope<J> {
-    base_public_key: String,
-    bitcoin_network: String,
-    liquid_network: liquid::Network,
+    state: PublicState,
     job: J,
-}
-
-impl Envelope<&Job> {
-    fn new<'a>(state: &PublicState, job: &'a Job) -> Envelope<&'a Job> {
-        Envelope {
-            base_public_key: state.base_key.to_string(),
-            bitcoin_network: policy::configured_network(state).1.to_owned(),
-            liquid_network: state.liquid_network,
-            job,
-        }
-    }
 }
 
 /// Admits a fully received request, runs it in a worker process and signs if requested.
@@ -167,21 +138,58 @@ pub(crate) async fn dispatch(state: SignerState, job: Job) -> Response {
 
 async fn run(state: SignerState, job: Job) -> Result<Reply, WorkError> {
     let permit = state.work.acquire().await?;
-    let input = serde_json::to_vec(&Envelope::new(&state.public, &job))
-        .map_err(|error| WorkError::WorkerFailed(error.to_string()))?;
+    let input = serde_json::to_vec(&Envelope {
+        state: state.public.clone(),
+        job: &job,
+    })
+    .map_err(|error| WorkError::WorkerFailed(error.to_string()))?;
     let output = permit.run_process(run_process(input)).await?;
     let reply = Reply::from_output(output)
         .ok_or_else(|| WorkError::WorkerFailed("malformed worker reply".to_owned()))?;
     match job {
-        Job::Authorize(request) if reply.status == StatusCode::OK => {
+        Job::Sign(request) if reply.status == StatusCode::OK => {
             let authorization: Authorization = serde_json::from_slice(&reply.body)
                 .map_err(|error| WorkError::WorkerFailed(error.to_string()))?;
             permit
-                .run(move || request.sign(&state, &authorization))
+                .run(move || handlers::sign_reply(&state, &request, authorization))
                 .await
         }
         _ => Ok(reply),
     }
+}
+
+/// Loads the configured plugin in a worker, never in this process, which holds the key.
+pub(crate) async fn load_plugin(
+    state: &PublicState,
+    path: PathBuf,
+) -> Result<JetPluginFile, String> {
+    let name = path.display().to_string();
+    let failed = |error: String| format!("Failed to load jet plugin {name}: {error}");
+    let file = std::fs::read(&path).map_err(|error| failed(error.to_string()))?;
+    let input = serde_json::to_vec(&Envelope {
+        state: state.clone(),
+        job: Job::Plugin {
+            path,
+            sha256: sha256::Hash::hash(&file).to_byte_array(),
+        },
+    })
+    .map_err(|error| failed(error.to_string()))?;
+    let output = tokio::time::timeout(MAX_WORKER_TIMEOUT, run_process(input))
+        .await
+        .map_err(|_| failed("timed out".into()))?
+        .map_err(|error| {
+            failed(match error {
+                WorkError::ProgramCrashed(status) => format!("it crashed with {status}"),
+                error => error.to_string(),
+            })
+        })?;
+    let reply = Reply::from_output(output).ok_or_else(|| failed("malformed reply".into()))?;
+    if reply.status != StatusCode::OK {
+        let error: ErrorResponse =
+            serde_json::from_slice(&reply.body).map_err(|error| failed(error.to_string()))?;
+        return Err(failed(error.error));
+    }
+    serde_json::from_slice(&reply.body).map_err(|error| failed(error.to_string()))
 }
 
 /// Unit tests run in the test harness, which has no `worker` subcommand, so they skip only
@@ -249,13 +257,7 @@ pub(crate) fn main() -> Result<(), String> {
 fn execute(input: &[u8]) -> Result<Vec<u8>, String> {
     let envelope: Envelope<Job> =
         serde_json::from_slice(input).map_err(|error| format!("Invalid worker job: {error}"))?;
-    let state = PublicState {
-        base_key: XOnlyPublicKey::from_str(&envelope.base_public_key)
-            .map_err(|error| format!("Invalid worker base key: {error}"))?,
-        bitcoin_network: envelope.bitcoin_network.parse()?,
-        liquid_network: envelope.liquid_network,
-    };
-    Ok(envelope.job.execute(&state).into_output())
+    Ok(envelope.job.execute(&envelope.state).into_output())
 }
 
 fn limit_resources() -> std::io::Result<()> {
@@ -300,6 +302,8 @@ fn data_memory_in_use() -> std::io::Result<libc::rlim_t> {
 
 #[cfg(test)]
 mod tests {
+    use simplicity_unchained_policy::{ContractSpec, Delay, Network};
+
     use super::*;
 
     #[test]
@@ -318,28 +322,34 @@ mod tests {
         let key = hex::encode([0xcd; 32]);
         let state = SignerState::new(
             &key,
-            simplicity_unchained_core::BitcoinNetwork::Testnet4,
-            Default::default(),
+            Network::Testnet4,
+            Network::LiquidTestnet,
             crate::work::WorkPool::for_tests(),
         )
         .unwrap();
-        let job = Job::Authorize(SignRequest::Bitcoin(policy::TransactionRequest {
-            profile_hash: String::new(),
-            network: String::new(),
-            program: String::new(),
-            redeem_script_hex: String::new(),
-            psbt_hex: String::new(),
-            input_index: 0,
-            user_pubkey: String::new(),
-            user_leaf_hash_hex: String::new(),
-            witness: None,
-        }));
-        let input = serde_json::to_vec(&Envelope::new(&state.public, &job)).unwrap();
+        let job = Job::Sign(TransactionRequest {
+            contract: ContractSpec {
+                profile: String::new(),
+                network: Network::Testnet4,
+                program: String::new(),
+                service_key: String::new(),
+                user_key: String::new(),
+                recovery_key: String::new(),
+                recovery_delay: Delay::Blocks(1),
+            },
+            transaction: String::new(),
+            witnesses: BTreeMap::new(),
+        });
+        let input = serde_json::to_vec(&Envelope {
+            state: state.public.clone(),
+            job: &job,
+        })
+        .unwrap();
         // Byte arrays would appear as JSON numbers: 0xcd is 205.
         let text = String::from_utf8(input.clone()).unwrap();
         assert!(!text.contains(&key) && !text.contains("205,205"));
         assert!(!input.windows(32).any(|bytes| bytes == [0xcd; 32]));
-        assert!(text.contains(&state.public.base_key.to_string()));
+        assert!(text.contains(&state.public.service_key.to_string()));
     }
 
     #[test]

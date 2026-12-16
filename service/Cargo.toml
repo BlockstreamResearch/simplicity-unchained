@@ -1,11 +1,10 @@
 [package]
 name = "service"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
 axum = "0.8.8"
-base64 = "0.22"
 clap = { workspace = true }
 hex = { workspace = true }
 hyper = { version = "1", features = ["http1", "server"] }
@@ -20,12 +19,14 @@ toml = "0.9.10"
 tracing = "0.1"
 tracing-subscriber = "0.3.0"
 
-simplicity-lang = { workspace = true }
-core = { path = "../core" }
-simplicity-unchained-policy = { path = "../policy" }
+simplicity-unchained-policy = { path = "../policy", features = ["plugins"] }
 
 [dev-dependencies]
+native_jets_bitcoin = { path = "../plugin_tests/native_jets/bitcoin" }
+native_jets_liquid = { path = "../plugin_tests/native_jets/liquid" }
+simplicity-unchained-client = { path = "../client", features = ["async", "plugins"] }
 http-body = "1"
 tempfile = "3"
+simplicityhl = { workspace = true }
 tokio = { version = "1.48.0", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }

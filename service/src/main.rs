@@ -8,10 +8,9 @@ mod worker;
 use cli::{Cli, Commands};
 use config::Config;
 
-use simplicity_unchained_core::BitcoinNetwork;
+use simplicity_unchained_policy::Network;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::str::FromStr;
 
 use axum::Router;
 use clap::Parser;
@@ -52,22 +51,27 @@ async fn start(config_path: PathBuf) -> Result<(), String> {
     let config =
         Config::from_file(config_path).map_err(|e| format!("Failed to load config: {}", e))?;
 
-    let bitcoin_network = BitcoinNetwork::from_str(&config.service.bitcoin_network)
-        .map_err(|e| format!("Failed to parse Bitcoin network: {}", e))?;
+    let bitcoin_network = network("Bitcoin", &config.service.bitcoin_network)?;
+    let liquid_network = network("Liquid", &config.service.liquid_network)?;
 
-    let liquid_network = config
-        .service
-        .liquid_network
-        .parse()
-        .map_err(|e| format!("Failed to parse Liquid policy network: {e}"))?;
-
-    let signer_state = SignerState::new(
+    let mut signer_state = SignerState::new(
         &config.service.private_key,
         bitcoin_network,
         liquid_network,
         config.service.work_pool()?,
     )
     .map_err(|e| format!("Failed to initialize signer state: {}", e))?;
+
+    if let Some(path) = config.service.jet_plugin {
+        let plugin = worker::load_plugin(&signer_state.public, path).await?;
+        info!(
+            "Custom jets: chain={} sha256={} jets={:?}",
+            plugin.chain,
+            hex::encode(plugin.sha256),
+            plugin.jets
+        );
+        signer_state.public.jet_plugin = Some(plugin);
+    }
 
     let shutdown =
         stop_signal().map_err(|e| format!("Failed to install stop signal handlers: {e}"))?;
@@ -86,6 +90,11 @@ async fn start(config_path: PathBuf) -> Result<(), String> {
     server::serve(listener, app, shutdown).await;
     info!("Service stopped");
     Ok(())
+}
+
+fn network(chain: &str, name: &str) -> Result<Network, String> {
+    name.parse()
+        .map_err(|e| format!("Failed to parse {chain} network: {e}"))
 }
 
 /// Returns a future that completes on SIGTERM, which Docker and systemd send, or Ctrl-C.
