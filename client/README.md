@@ -7,7 +7,7 @@ BDK doesn't support Liquid, so for Liquid contracts the SDK has [its own wallet 
 ```toml
 [dependencies]
 bdk_wallet = "3.2.1"
-simplicity-unchained-client = { git = "https://github.com/BlockstreamResearch/simplicity-unchained" }
+simplicity-unchained-client = "0.2.1"
 ```
 
 ## Start with a BDK wallet

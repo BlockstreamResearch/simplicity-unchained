@@ -11,7 +11,9 @@ use crate::{Chain, ContractSpec, Error, Result};
 /// A `param::` or `witness::` name that a program declares, and its SimplicityHL type.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Declared {
+    /// The name, without `param::` or `witness::`.
     pub name: String,
+    /// The type, as it is written in SimplicityHL.
     #[serde(rename = "type")]
     pub ty: String,
 }
@@ -54,6 +56,7 @@ impl Policy {
         Ok(declared(template(chain, source)?.parameters().iter()))
     }
 
+    /// The chain that the policy was compiled for.
     pub fn chain(&self) -> Chain {
         self.chain
     }

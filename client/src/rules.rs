@@ -42,6 +42,7 @@ pub struct Rules {
 }
 
 impl Rules {
+    /// Starts without rules. Add at least one before you compile.
     pub fn new(network: Network) -> Self {
         Self {
             network,
@@ -113,6 +114,7 @@ impl Rules {
         self
     }
 
+    /// Compiles the rules to a policy.
     pub fn compile(&self) -> Result<Policy> {
         Policy::compile(self.network.chain(), &self.source()?)
     }
