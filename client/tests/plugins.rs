@@ -1,5 +1,6 @@
 //! Contracts whose policies use custom jets from a native plugin.
 
+mod bitcoin_coins;
 #[path = "../../policy/tests/common/mod.rs"]
 mod common;
 mod liquid_coins;
@@ -7,16 +8,12 @@ mod plugin_files;
 
 use std::collections::BTreeMap;
 
+use bitcoin_coins::BitcoinWallet;
 use common::*;
 use liquid_coins::{LiquidWallet, usdt};
 use simplicity_unchained_client::{
-    Chain, CheckedSpend, Contract, ContractSpec, Error, JetPlugin, Network, Path, Policy,
-    bitcoin::{self, Amount, OutPoint, Txid},
-    kernel::simplicity::{
-        BitIter, Cmr, CommitNode,
-        bitcoin::{consensus::serialize, hashes::Hash},
-        jet,
-    },
+    Chain, CheckedSpend, Contract, ContractSpec, Error, JetPlugin, Network, Path, Policy, bitcoin,
+    kernel::simplicity::{BitIter, Cmr, CommitNode, bitcoin::consensus::serialize, jet},
 };
 
 const NETWORKS: [Network; 2] = [Network::Testnet4, Network::LiquidTestnet];
@@ -32,16 +29,9 @@ fn contract(network: Network, source: &str) -> Contract {
 }
 
 fn bitcoin_spend(contract: &Contract) -> bitcoin::Spend {
-    let coin = bitcoin::Coin {
-        outpoint: OutPoint::new(Txid::from_byte_array([1; 32]), 0),
-        path: Path::receive(3),
-        value: Amount::from_sat(100_000),
-    };
-    let psbt = bitcoin::SpendBuilder::new(contract, [coin])
-        .change(Path::change(5))
-        .build()
-        .unwrap();
-    bitcoin::Spend::new(contract, psbt).unwrap()
+    let mut wallet = BitcoinWallet::new(contract.clone(), &[(Path::receive(3), 100_000)]);
+    let own = bitcoin::address(contract, Path::receive(5)).unwrap();
+    wallet.spend(&[(own, 50_000)], None)
 }
 
 /// Whether the policy accepts a spend. Any error but a rejection fails the test.

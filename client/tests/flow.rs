@@ -1,22 +1,23 @@
 //! Complete co-signing flows, dishonest services, attacks on Liquid and recovery.
 
+mod bitcoin_coins;
 #[path = "../../policy/tests/common/mod.rs"]
 mod common;
 mod liquid_coins;
 
 use std::collections::BTreeMap;
 
+use bitcoin_coins::BitcoinWallet;
 use common::*;
 use liquid_coins::{LiquidWallet, usdt};
 use simplicity_unchained_client::{
-    AccountKey, CheckedSpend, Contract, CosignRequest, Delay, Error, Network, Path,
+    AccountKey, CheckedSpend, Contract, ContractSpec, CosignRequest, Delay, Error, Network, Path,
     api::{Capabilities, ContractResponse, InputSignature, SignResponse},
-    bitcoin::{self, Amount, OutPoint, Transaction, TxOut, Txid},
+    bitcoin::{self, Amount, Transaction, TxOut},
     check_capabilities, check_contract,
     kernel::simplicity::{
         bitcoin::{
-            Address, KnownHrp, bip32::ChildNumber, consensus::serialize, hashes::Hash,
-            secp256k1::Message,
+            Address, KnownHrp, bip32::ChildNumber, consensus::serialize, secp256k1::Message,
         },
         elements,
     },
@@ -43,26 +44,13 @@ fn payee() -> Address {
     Address::p2tr(&secp(), key, None, KnownHrp::Testnets)
 }
 
-fn coins() -> Vec<bitcoin::Coin> {
-    [(Path::receive(1), 60_000), (Path::change(7), 40_000)]
-        .into_iter()
-        .enumerate()
-        .map(|(index, (path, value))| bitcoin::Coin {
-            outpoint: OutPoint::new(Txid::from_byte_array([index as u8 + 1; 32]), 1),
-            path,
-            value: Amount::from_sat(value),
-        })
-        .collect()
+fn bitcoin_wallet(contract: &Contract) -> BitcoinWallet {
+    let coins = [(Path::receive(1), 60_000), (Path::change(7), 40_000)];
+    BitcoinWallet::new(contract.clone(), &coins)
 }
 
 fn bitcoin_spend(contract: &Contract) -> bitcoin::Spend {
-    let psbt = bitcoin::SpendBuilder::new(contract, coins())
-        .pay(&payee(), Amount::from_sat(30_000))
-        .change(Path::change(8))
-        .fee_rate(bitcoin::FeeRate::from_sat_per_vb(3).unwrap())
-        .build()
-        .unwrap();
-    bitcoin::Spend::new(contract, psbt).unwrap()
+    bitcoin_wallet(contract).spend(&[(payee(), 30_000)], None)
 }
 
 /// An honest service's answer.
@@ -120,29 +108,19 @@ fn consensus_verify(tx: &Transaction, spent: &[TxOut]) -> Result<(), bitcoincons
     })
 }
 
-fn spent(contract: &Contract) -> Vec<TxOut> {
-    coins()
-        .iter()
-        .map(|coin| TxOut {
-            value: coin.value,
-            script_pubkey: bitcoin::output(contract, coin.path).unwrap().script_pubkey,
-        })
-        .collect()
-}
-
 #[test]
 fn bitcoin_from_contract_to_transaction() {
     let contract = contract(Network::Testnet4, POLICY);
-    let mut spend = cosign(&contract, bitcoin_spend(&contract));
+    let mut wallet = bitcoin_wallet(&contract);
+    let mut spend = cosign(&contract, wallet.spend(&[(payee(), 30_000)], None));
     assert!(spend.finalize().is_err());
     user(Network::Testnet4).sign(&mut spend).unwrap();
     let tx = spend.transaction().unwrap();
-    consensus_verify(&tx, &spent(&contract)).unwrap();
-    // The builder's fee is exact.
-    let fee = spend.summary().fee;
-    assert_eq!(fee, tx.weight().to_wu().div_ceil(4) * 3);
-    assert!(tx.weight().to_wu() * 3 <= fee * 4);
-    assert_eq!(spend.summary().outputs[1].path, Some(Path::change(8)));
+    consensus_verify(&tx, &wallet.spent(&tx)).unwrap();
+    // BDK pays enough for the transaction's size.
+    assert!(spend.summary().fee * 4 >= tx.weight().to_wu());
+    let mut change = spend.summary().outputs.iter().filter_map(|o| o.path);
+    assert!(change.next().unwrap().change && change.next().is_none());
     // The recovery key isn't the user's.
     let mut spend = bitcoin_spend(&contract);
     assert!(recovery(Network::Testnet4).sign(&mut spend).is_err());
@@ -150,43 +128,27 @@ fn bitcoin_from_contract_to_transaction() {
 
 #[test]
 fn bitcoin_recovery_needs_no_service() {
-    let contract = contract(Network::Testnet4, POLICY);
-    let builder = || {
-        bitcoin::SpendBuilder::new(&contract, coins())
-            .pay(&payee(), Amount::from_sat(99_000))
-            .fee_rate(bitcoin::FeeRate::from_sat_per_vb(3).unwrap())
-    };
-    let tx = builder().recover(&recovery(Network::Testnet4)).unwrap();
-    consensus_verify(&tx, &spent(&contract)).unwrap();
-    assert_eq!(tx.input[0].sequence.0, Delay::Blocks(144).sequence());
-    assert!(builder().recover(&user(Network::Testnet4)).is_err());
-}
-
-#[test]
-fn bitcoin_builder_reports_mistakes() {
-    let contract = contract(Network::Testnet4, POLICY);
-    let builder = || bitcoin::SpendBuilder::new(&contract, coins());
-    let sats = Amount::from_sat;
-    assert!(matches!(
-        builder().pay(&payee(), sats(99_999)).build(),
-        Err(Error::InsufficientFunds { .. })
-    ));
-    for (builder, reason) in [
-        (builder().pay(&payee(), sats(100)), "dust"),
-        (builder().pay(&payee(), sats(20_000)), "left over"),
-        (builder(), "add a payment"),
-        (bitcoin::SpendBuilder::new(&contract, []), "at least one"),
-    ] {
-        let error = builder.build().unwrap_err().to_string();
-        assert!(error.contains(reason), "{error}");
-    }
-    // Change below the dust limit goes to the fee.
-    let psbt = builder()
-        .pay(&payee(), sats(99_600))
-        .change(Path::change(0))
-        .build()
+    for delay in [Delay::Blocks(144), Delay::Intervals(170)] {
+        let contract = Contract::from_spec(ContractSpec {
+            recovery_delay: delay,
+            ..spec(Network::Testnet4, POLICY)
+        })
         .unwrap();
-    assert_eq!(psbt.unsigned_tx.output.len(), 1);
+        let mut wallet = bitcoin_wallet(&contract);
+        let mut recover = |seed, sequence| {
+            let condition = bitcoin::with_recovery_key(&contract);
+            let mut psbt = wallet.psbt(&[(payee(), 99_000)], condition, sequence);
+            let key = master(Network::Testnet4, seed);
+            psbt.sign(&key, wallet.wallet.secp_ctx()).unwrap();
+            let tx = bitcoin::finalize_recovery(&wallet.wallet, psbt)?;
+            consensus_verify(&tx, &wallet.spent(&tx)).unwrap();
+            Ok::<_, Error>(tx)
+        };
+        let tx = recover(RECOVERY, None).unwrap();
+        assert_eq!(tx.input[0].sequence.0, delay.sequence());
+        assert!(recover(USER, None).is_err());
+        assert!(recover(RECOVERY, Some(delay.sequence() + 1)).is_ok());
+    }
 }
 
 #[test]
@@ -203,7 +165,7 @@ fn dishonest_services_are_caught() {
     finish(&|_| ()).unwrap();
     let changes: [&dyn Fn(&mut SignResponse); 6] = [
         &|r| r.summary.fee += 1,
-        &|r| r.summary.outputs[0].path = Some(Path::change(0)),
+        &|r| r.summary.outputs[0].path = Some(Path::change(99)),
         &|r| *r.costs.get_mut(&0).unwrap() += 1,
         &|r| drop(r.signatures.pop()),
         &|r| r.signatures[0].signature = r.signatures[1].signature.clone(),
@@ -235,10 +197,10 @@ fn dishonest_services_are_caught() {
     assert!(matches!(failed(200, b"<html>"), Error::Transport(_)));
 
     // The policy refuses locally, so nothing is sent.
-    let expensive = bitcoin::SpendBuilder::new(&contract, coins())
-        .pay(&payee(), Amount::from_sat(94_000))
-        .build()
-        .unwrap();
+    let mut expensive = bitcoin_spend(&contract).psbt().clone();
+    for output in &mut expensive.unsigned_tx.output {
+        output.value -= Amount::from_sat(3_000);
+    }
     let spend = bitcoin::Spend::new(&contract, expensive).unwrap();
     let error = CosignRequest::new(&contract, spend, &NONE).err().unwrap();
     assert!(error.is_policy_rejection());
@@ -676,18 +638,10 @@ fn liquid_coins_without_an_asset_blinding_factor_block_nothing() {
 }
 
 #[test]
-fn builders_refuse_change_that_does_not_count() {
+fn the_liquid_builder_refuses_change_that_does_not_count() {
     use simplicity_unchained_client::kernel::MAX_OUTPUT_INDEX;
-    let contract = contract(Network::Testnet4, POLICY);
-    let bitcoin = |index| {
-        bitcoin::SpendBuilder::new(&contract, coins())
-            .change(Path::change(index))
-            .build()
-    };
-    bitcoin(MAX_OUTPUT_INDEX - 1).unwrap();
-    assert!(bitcoin(MAX_OUTPUT_INDEX).is_err());
     // Two assets need two addresses.
-    let wallet = LiquidWallet::new(self::contract(Network::LiquidTestnet, LIQUID_POLICY));
+    let wallet = LiquidWallet::new(contract(Network::LiquidTestnet, LIQUID_POLICY));
     let liquid = |index| {
         liquid::SpendBuilder::new(&wallet.contract, wallet.coins.clone())
             .change(Path::change(index))
@@ -700,7 +654,7 @@ fn builders_refuse_change_that_does_not_count() {
 /// Whoever recovers may no longer have the custom jets.
 #[test]
 fn recovery_never_reads_the_program() {
-    use simplicity_unchained_client::{Chain, ContractSpec};
+    use simplicity_unchained_client::Chain;
     for network in [Network::Testnet4, Network::LiquidTestnet] {
         // Like a program with custom jets, this can't be decoded.
         let spec = ContractSpec {
@@ -715,10 +669,12 @@ fn recovery_never_reads_the_program() {
         assert!(Contract::from_json_for_recovery(&json.replace("144", "143")).is_err());
         match network.chain() {
             Chain::Bitcoin => {
-                bitcoin::SpendBuilder::new(&contract, coins())
-                    .rest_to(&payee())
-                    .recover(&recovery(network))
-                    .unwrap();
+                let mut wallet = bitcoin_wallet(&contract);
+                let condition = bitcoin::with_recovery_key(&contract);
+                let mut psbt = wallet.psbt(&[(payee(), 99_000)], condition, None);
+                let key = master(network, RECOVERY);
+                psbt.sign(&key, wallet.wallet.secp_ctx()).unwrap();
+                bitcoin::finalize_recovery(&wallet.wallet, psbt).unwrap();
                 assert!(bitcoin_spend(&contract).evaluate_all(&NONE).is_err());
             }
             Chain::Liquid => {
@@ -749,31 +705,8 @@ fn requests_hold_no_signatures() {
 }
 
 #[test]
-fn builders_select_only_the_coins_they_need() {
-    let contract = contract(Network::Testnet4, POLICY);
-    // Dust that anyone could send, more than one transaction can spend.
-    let coins: Vec<_> = (0..40u8)
-        .map(|index| bitcoin::Coin {
-            outpoint: OutPoint::new(Txid::from_byte_array([index + 1; 32]), 0),
-            path: Path::receive(index.into()),
-            value: Amount::from_sat(if index >= 38 { 50_000 } else { 330 }),
-        })
-        .collect();
-    let inputs = |value| {
-        bitcoin::SpendBuilder::select(&contract, coins.clone())
-            .pay(&payee(), Amount::from_sat(value))
-            .change(Path::change(0))
-            .build()
-            .map(|psbt| psbt.inputs.len())
-    };
-    assert_eq!(inputs(10_000).unwrap(), 1);
-    assert_eq!(inputs(60_000).unwrap(), 2);
-    assert!(matches!(
-        inputs(200_000),
-        Err(Error::InsufficientFunds { .. })
-    ));
-
-    let wallet = LiquidWallet::new(self::contract(Network::LiquidTestnet, LIQUID_POLICY));
+fn the_liquid_builder_selects_only_the_coins_it_needs() {
+    let wallet = LiquidWallet::new(contract(Network::LiquidTestnet, LIQUID_POLICY));
     let lbtc = Network::LiquidTestnet.fee_asset().unwrap();
     for (asset, expected) in [(lbtc, 1), (usdt(), 2)] {
         let pset = liquid::SpendBuilder::select(&wallet.contract, wallet.coins.clone())

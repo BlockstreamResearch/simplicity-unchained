@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+#[cfg(feature = "blocking")]
+pub use crate::esplora::{Coins, Esplora};
 pub use crate::kernel::{
     liquid::{ContractOutput, Leaf, Spend, address, blinding_key, disclose_input, output, unblind},
     simplicity::elements::{

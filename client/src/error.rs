@@ -16,7 +16,7 @@ pub enum Error {
     /// The selected coins don't cover the payments and the fee.
     #[error("insufficient {asset}: {available} available, {required} required")]
     InsufficientFunds {
-        /// Asset ID on Liquid, `BTC` on Bitcoin.
+        /// Asset ID.
         asset: String,
         available: u64,
         required: u64,
